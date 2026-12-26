@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import org.json.JSONArray
+import org.json.JSONObject
 import android.net.Uri
 import android.os.Build
 import android.media.projection.MediaProjectionManager
@@ -18,6 +20,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -52,6 +55,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchEar: SwitchCompat
     private lateinit var switchCam: SwitchCompat
     private lateinit var tvSenses: TextView
+    private lateinit var tvAgentsStatus: TextView
+    private lateinit var btnAgentsRefresh: Button
+    private lateinit var agentsList: LinearLayout
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
     private lateinit var switchApi: SwitchCompat
@@ -62,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private var resumed = false
     private var pendingSense: String? = null
     private var updatingSenses = false
+    private var agentsLoading = false
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -153,6 +160,10 @@ class MainActivity : AppCompatActivity() {
         switchEar = findViewById(R.id.switchEar)
         switchCam = findViewById(R.id.switchCam)
         tvSenses = findViewById(R.id.tvSenses)
+        tvAgentsStatus = findViewById(R.id.tvAgentsStatus)
+        btnAgentsRefresh = findViewById(R.id.btnAgentsRefresh)
+        agentsList = findViewById(R.id.agentsList)
+        btnAgentsRefresh.setOnClickListener { loadAgents() }
         val btnSaveRelay = findViewById<Button>(R.id.btnSaveRelay)
 
         val btnPermission = findViewById<Button>(R.id.btnPermission)
@@ -402,6 +413,108 @@ class MainActivity : AppCompatActivity() {
         resumed = true
         updateUi()
         seekSize.postDelayed(refreshRunnable, 1000)
+        if (PackStore.relayUrl(this).isNotEmpty() && PackStore.deviceKey(this).isNotEmpty()) loadAgents()
+    }
+
+    // ---- Agents (phone view of the relay registry; on/off only, no keys) ----
+
+    private fun loadAgents() {
+        if (agentsLoading) return
+        if (PackStore.relayUrl(this).isEmpty() || PackStore.deviceKey(this).isEmpty()) {
+            tvAgentsStatus.text = "Agents: set the relay URL and device key first"
+            return
+        }
+        agentsLoading = true
+        tvAgentsStatus.text = "Agents: loading…"
+        btnAgentsRefresh.isEnabled = false
+        Thread {
+            try {
+                val arr = AgentsApi.list(this)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnAgentsRefresh.isEnabled = true
+                    showAgents(arr)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    agentsLoading = false
+                    btnAgentsRefresh.isEnabled = true
+                    tvAgentsStatus.text = "Agents: error (${e.message ?: "could not reach the relay"})"
+                }
+            }
+        }.start()
+    }
+
+    private fun showAgents(arr: JSONArray) {
+        agentsList.removeAllViews()
+        var on = 0
+        for (i in 0 until arr.length()) {
+            val a = arr.optJSONObject(i) ?: continue
+            if (a.optBoolean("enabled", false)) on++
+            agentsList.addView(agentRow(a))
+        }
+        agentsLoading = false
+        tvAgentsStatus.text = when {
+            arr.length() == 0 -> "Agents: none yet (the owner makes keys with the admin curl)"
+            else -> "Agents: ${arr.length()} (${on} on, ${arr.length() - on} off)"
+        }
+    }
+
+    private fun agentRow(a: JSONObject): android.view.View {
+        val d = resources.displayMetrics.density
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = android.view.Gravity.CENTER_VERTICAL
+        row.setPadding(0, (6 * d).toInt(), 0, (6 * d).toInt())
+        val tv = TextView(this)
+        tv.text = "${a.optString("name", "?")}\n${lastSeenText(a.optLong("lastUsedAt", 0L))}"
+        tv.textSize = 14f
+        tv.setTextColor(ContextCompat.getColor(this, R.color.ink))
+        row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val sw = SwitchCompat(this)
+        sw.isChecked = a.optBoolean("enabled", false)
+        val id = a.optString("id", "")
+        val name = a.optString("name", "agent")
+        sw.setOnCheckedChangeListener { btn, checked ->
+            btn.isEnabled = false
+            setAgentEnabled(id, name, checked)
+        }
+        row.addView(sw)
+        return row
+    }
+
+    private fun setAgentEnabled(id: String, name: String, enabled: Boolean) {
+        tvAgentsStatus.text = "Agents: saving…"
+        Thread {
+            try {
+                AgentsApi.setEnabled(this, id, enabled)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    toast("$name is now ${if (enabled) "on" else "off"}")
+                    agentsLoading = false
+                    loadAgents()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    toast("Could not change $name: ${e.message ?: "relay error"}")
+                    agentsLoading = false
+                    loadAgents()
+                }
+            }
+        }.start()
+    }
+
+    private fun lastSeenText(ts: Long): String {
+        if (ts <= 0L) return "never used"
+        val d = System.currentTimeMillis() - ts
+        return when {
+            d < 60000L -> "last seen just now"
+            d < 3600000L -> "last seen ${d / 60000L} min ago"
+            d < 86400000L -> "last seen ${d / 3600000L} h ago"
+            else -> "last seen ${d / 86400000L} d ago"
+        }
     }
 
     override fun onPause() {

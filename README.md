@@ -1,6 +1,6 @@
 # Sprite Pet (Android)
 
-By Mobetta (Joegetta Mobetta LLC). Version 1.2.0.
+By Mobetta (Joegetta Mobetta LLC). Version 1.3.0.
 
 Sprite Pet puts an animated pixel-art sprite on top of all other apps. The sprite
 wanders a little, can be dragged with a finger, and reacts when you tap it. It
@@ -15,7 +15,7 @@ sprite from anywhere. The relay is **off by default**.
 
 - Package: `com.mobetta.spritepet`
 - Min Android: 8.0 (API 26). Target: Android 15 (API 35).
-- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.2.0, 3,317,264 bytes)
+- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.3.0, 3,322,328 bytes)
 - Phone download link: <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk>
 - Relay Worker: <https://sprite-pet-relay.joemobetta.com> (Cloudflare Worker + SQLite Durable Object)
   (simple download page: <https://sprite-pet-9ydjfp.freebuff.site/>)
@@ -111,6 +111,7 @@ Appear on top**.
 | **Senses** switches: Eye, Ear, Camera | Three toggles, all **off by default** (see section 6). Each one asks for its own permission or consent |
 | Sense settings (spinners) | Ear source (device sound / phone mic), clip length 2–15 s (default 5 s), eye frame rate (default 1 s = 1 frame/s), image quality (Low/Medium/High, default Medium) |
 | Sense status line | `Senses: off` or `Senses: eye, ear` etc. |
+| **Agents** section (v1.3.0) | Status line, **Refresh agents** button and one row per agent: name, "last seen …" and an on/off switch. Uses the device key; no keys are shown and no typing is needed (section 7) |
 | Test buttons | Say "hi", Play react, Move left, Move right |
 
 ---
@@ -249,7 +250,7 @@ curl -s $API/ping
 ```
 
 ```json
-{"ok":true,"app":"sprite-pet","version":"1.2.0"}
+{"ok":true,"app":"sprite-pet","version":"1.3.0"}
 ```
 
 #### GET /state
@@ -263,7 +264,7 @@ curl -s -H "$AUTH" $API/state
 
 ```json
 {
-  "ok": true, "app": "sprite-pet", "version": "1.2.0",
+  "ok": true, "app": "sprite-pet", "version": "1.3.0",
   "pack": "builtin-blob", "packSource": "builtin",
   "animation": "idle",
   "x": 745, "y": 1490,
@@ -436,13 +437,13 @@ Example 401:
 
 ---
 
-## 5. Cloud relay (v1.1.1) — drive the phone from anywhere
+## 5. Cloud relay — drive the phone from anywhere
 
 A cloud agent (for example Bogey) cannot reach `localhost:8790` on the phone.
 The relay is a small Cloudflare Worker (`sprite-pet-relay`) with one SQLite
-Durable Object. Agents queue commands with the **agent key**; the phone polls
-for them with the **device key**, runs them with the same overlay code as the
-local API, posts the result back and reports its state.
+Durable Object. Each agent has its own **agent key** (v1.3.0, section 7); the
+phone polls with the **device key**, runs commands with the same overlay code
+as the local API, posts the result back and reports its state.
 
 - URL: **<https://sprite-pet-relay.joemobetta.com>** (also `/health` and `/` for
 the browser test page)
@@ -457,14 +458,20 @@ the browser test page)
   instead. (To use the workers.dev URL: Cloudflare dashboard > Workers & Pages >
   `sprite-pet-relay` > Settings > Domains & Routes > enable `workers.dev`.)
 
-### The two keys
+### Keys: owner key, agent keys, device key (v1.3.0)
 
-The Worker has two secrets, set as Worker version bindings:
+The Worker has two secrets, set as Worker version bindings, plus the agent
+registry inside the Durable Object:
 
-| Secret | Who uses it | Where it lives |
+| Key | Who uses it | Where it lives |
 | --- | --- | --- |
-| `AGENT_KEY` | agents such as Bogey, and the browser test page (`Authorization: Bearer <agent key>` on `/agent/*`) | **`relay/AGENT_ACCESS.md`** in this repo folder (see below) |
-| `DEVICE_KEY` | the phone app only (`Authorization: Bearer <device key>` on `/phone/*`) | built into the app as the default for device `android-1` (v1.1.1) |
+| `AGENT_KEY` = **owner key** | the owner (Joseph) only, on `/admin/*`: create, list, switch on/off and delete agent keys. The owner key is not an agent key and gets 401 on `/agent/*` | **`relay/AGENT_ACCESS.md`** in this repo folder (see below) |
+| per-agent **agent keys** (v1.3.0) | agents such as Bogey, one key each, on `/agent/*` (commands, state, latest media). Only the sha256 hash is stored; the plain key is shown once when the agent is created | the agent's own copy of `relay/AGENT_ACCESS.md`; the relay stores only the hash |
+| `DEVICE_KEY` | the phone app only (`Authorization: Bearer <device key>` on `/phone/*`, including the phone's own agent switchboard `/phone/agents`) | built into the app as the default for device `android-1` (v1.1.1+) |
+
+Earlier versions used the single `AGENT_KEY` directly on `/agent/*`. That key
+is now the **owner key** (admin only). Agent "Bogey" has its own key; see
+section 7.
 
 **Zero typing on the phone.** The device key for `android-1` is the built-in
 default in `PackStore.DEFAULT_DEVICE_KEY`, so the app opens with the Relay URL,
@@ -473,8 +480,9 @@ the fields and tap **Save relay settings** at any time to use another device id,
 URL or key. (Installing v1.1.1 over v1.0.0 keeps old settings; an empty Device
 key field falls back to the built-in key on Save.)
 
-**The agent key is one file.** `relay/AGENT_ACCESS.md` holds the agent key and
-the exact curl example. It is the one thing to hand to an agent. Because this
+**The access notes are one file.** `relay/AGENT_ACCESS.md` holds the owner key
+and the key of agent "Bogey" plus the exact curl examples. It is the one thing
+to hand to an agent. Because this
 GitHub repo is public, `relay/AGENT_ACCESS.md` is listed in `.gitignore`
 (root and `relay/`) and is **never committed**: a public repo would expose the
 key to everyone. It stays only in the local project folder (and in the source
@@ -483,8 +491,10 @@ chats, commits and public places. To rotate a key, create a new Worker version
 with a new `secret_text` binding of the same name, then update
 `relay/AGENT_ACCESS.md` (and rebuild the app if you rotate the device key).
 
-Swapping the keys does not work: `/agent/*` only accepts the agent key and
-`/phone/*` only the device key (both return 401 otherwise).
+Swapping the keys does not work: `/agent/*` only accepts an enabled agent key
+(401 for an unknown key, 403 `{"ok":false,"error":"agent disabled"}` when that
+agent is switched off), `/admin/*` only the owner key and `/phone/*` only the
+device key. The owner key and the device key both get 401 on `/agent/*`.
 
 ### Setup on the phone (first connection, no typing)
 
@@ -521,6 +531,12 @@ All error replies are JSON: `{"ok":false,"error":"…"}` with a clear HTTP code
 | `GET /phone/poll?deviceId=…` | device | — | up to 20 commands, marks them `taken`; includes `pending`, `pollAfterMs` |
 | `POST /phone/result` | device | `{deviceId, id, ok, result}` or `{deviceId, id, ok:false, error}` | `status` `done`/`error`; repeats are accepted as `duplicate` |
 | `POST /phone/state` | device | `{deviceId, state}` | stores the last state and marks the device seen |
+| `GET /admin/agents` | owner | — | `{"ok":true,"agents":[{id, name, enabled, createdAt, lastUsedAt}]}`; never the key or its hash |
+| `POST /admin/agents` | owner | `{name}` (1–64 chars) | creates an agent; returns `{ok, id, name, key, note}` with the plain key **once** ("Copy this key now…"). Only the sha256 hash is stored. Max 50 agents |
+| `POST /admin/agents/{id}/enabled` | owner | `{enabled: true\|false}` | switches one agent on or off; returns `{ok, id, name, enabled, createdAt, lastUsedAt}` |
+| `DELETE /admin/agents/{id}` | owner | — | removes the agent; its key stops working (401) |
+| `GET /phone/agents` | device | — | same list as `/admin/agents` (id, name, enabled, createdAt, lastUsedAt; no keys or hashes) for the app's Agents section |
+| `POST /phone/agents/{id}/enabled` | device | `{enabled: true\|false}` | switches one agent on or off from the app. The device key cannot create or delete agents (403 / 404) |
 | `POST /phone/media` | device | `{deviceId, type, ts?, data}` (`type` = `screen`/`audio`/`camera`, `data` = base64) | keeps only the newest item of each type for that device; `413` with a clear error when over the cap (screen 400,000 B, camera 600,000 B, audio 200,000 B) |
 | `GET /agent/latest?deviceId=…&type=screen|audio|camera` | agent | — | newest item: `{ok, type, ts, mime, size, data}`; `404` when that type has no media yet |
 
@@ -742,7 +758,105 @@ media attached to `GET /agent/commands?id=`.
 
 ---
 
-## 7. Test on the phone
+## 7. Agents: one key per agent (v1.3.0) — switch one off without touching the others
+
+The relay keeps a small **agent registry** in its Durable Object. Each agent
+has an id, a display name, the **sha256 hash of its key**, an `enabled` flag,
+`createdAt` and `lastUsedAt`. The relay stores hashes only: the plain key is
+returned once when the agent is created and never again (not in lists, not in
+logs). Many agents can use the relay at the same time, each with its own key.
+
+- **Owner key** (`AGENT_KEY` binding, value in `relay/AGENT_ACCESS.md`): admin
+  only. `POST /admin/agents` creates an agent, `GET /admin/agents` lists them,
+  `POST /admin/agents/{id}/enabled` switches one on or off, `DELETE
+  /admin/agents/{id}` removes it.
+- **Agent key** (`spk_agent_…`, one per agent): used on every `/agent/*` route
+  (`command`, `state`, `commands`, `latest`) and on the browser test page.
+  Every `/agent/*` call hashes the bearer key and looks it up in the registry:
+  - good key and agent enabled → the call works and `lastUsedAt` is updated;
+  - unknown key (or no key, or the owner/device key) → `401`
+    `{"ok":false,"error":"unknown agent key"}`;
+  - agent switched off → `403` `{"ok":false,"error":"agent disabled"}`.
+- **Device key**: unchanged for `/phone/*`, plus the phone view below.
+
+**What happens when an agent is switched off:** its key is refused at once on
+every `/agent/*` route with `403 {"ok":false,"error":"agent disabled"}`; other
+agents and the phone keep working, and switching it back on makes the same key
+work again (a deleted agent's key stays dead with `401`).
+
+### Make a key for an agent (owner key, exact curl)
+
+```bash
+OWNER_KEY='...'      # owner key: env.AGENT_KEY, in relay/AGENT_ACCESS.md
+curl -s -X POST https://sprite-pet-relay.joemobetta.com/admin/agents \
+  -H "Authorization: Bearer $OWNER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Bogey"}'
+```
+
+Reply (the only time the key is shown):
+
+```json
+{"ok":true,"id":"<uuid>","name":"Bogey","key":"spk_agent_<48 hex>","note":"Copy this key now: it is shown only once, the relay stores only its hash."}
+```
+
+Give the agent its `key` once (it goes in the agent's own notes, never in this
+repo, the site or the APK). To make a key for another agent, call the same curl
+with another name (for example `{"name":"Scout"}`).
+
+Other owner calls:
+
+```bash
+# list agents (name, enabled, createdAt, lastUsedAt; no keys, no hashes)
+curl -s -H "Authorization: Bearer $OWNER_KEY" https://sprite-pet-relay.joemobetta.com/admin/agents
+# switch one agent off / on
+curl -s -X POST https://sprite-pet-relay.joemobetta.com/admin/agents/<id>/enabled \
+  -H "Authorization: Bearer $OWNER_KEY" -H "Content-Type: application/json" -d '{"enabled":false}'
+# remove an agent for good
+curl -s -X DELETE https://sprite-pet-relay.joemobetta.com/admin/agents/<id> \
+  -H "Authorization: Bearer $OWNER_KEY"
+```
+
+### Switch an agent off on the phone (the 3 taps)
+
+The app v1.3.0 has a new **Agents** section. It uses only the device key, shows
+no keys, and needs no typing.
+
+1. Open **Sprite Pet** and scroll to **Agents (keys for cloud agents)** (the
+   list loads when the app opens; **Refresh agents** reloads it).
+2. Find the agent (name, and "last seen 3 min ago" or "never used") and tap its
+   **switch** to turn it off. A toast says "Bogey is now off"; the list reloads.
+3. That is it: that agent's key is refused at once on the relay, and the other
+   agents keep working. Tap the switch again to turn it back on.
+
+The same switchboard is available with the device key:
+
+```bash
+DEVICE_KEY='...'     # built into the app (PackStore.DEFAULT_DEVICE_KEY)
+# the phone view of the list
+curl -s -H "Authorization: Bearer $DEVICE_KEY" https://sprite-pet-relay.joemobetta.com/phone/agents
+# switch one agent on or off
+curl -s -X POST https://sprite-pet-relay.joemobetta.com/phone/agents/<id>/enabled \
+  -H "Authorization: Bearer $DEVICE_KEY" -H "Content-Type: application/json" -d '{"enabled":false}'
+```
+
+The device key cannot create or delete agents: `POST /phone/agents` and
+`DELETE /phone/agents/{id}` return `403`. Only the owner key can do that.
+
+Agent "Bogey" already exists on the live relay (enabled, with its own key in
+`relay/AGENT_ACCESS.md`); the old master key in that file is now the owner key
+and no longer works on `/agent/*`.
+
+Worker tests for the registry: `cd relay && node --test test/*.test.mjs`
+(17 tests) covers create, list, a good key working, 401 for unknown keys and
+the owner/device keys on `/agent/*`, 403 `agent disabled` on every route, other
+agents unaffected, `lastUsedAt` updating only on successful calls, the hash-only
+storage and secret-free lists, the phone list and toggle, the device key being
+refused for create/delete, and delete.
+
+---
+
+## 8. Test on the phone
 
 1. Install the APK and open the app. The status card shows
    **Appear on top: granted** after you allow it.
@@ -786,7 +900,7 @@ curl -s -i $API/state
 
 ---
 
-## 8. Build from source
+## 9. Build from source
 
 Requirements: JDK 17, Android SDK (platform 35, build-tools 35.0.0), Gradle 8.9
 (the repo has no Gradle wrapper; use Gradle 8.9 or Android Studio).
@@ -821,7 +935,7 @@ app/src/main/java/com/mobetta/spritepet/
   PackDownloader.kt  pack download shared by the local API and the relay client
   RelayClient.kt     relay poller: poll, run command, post result, report state
 app/src/main/res/layout/activity_main.xml
-dist/sprite-pet-debug.apk        built debug APK (v1.2.0)
+dist/sprite-pet-debug.apk        built debug APK (v1.3.0)
   relay/
   AGENT_ACCESS.md    agent key + curl example (gitignored, never committed)
   src/index.js       Cloudflare Worker + Durable Object SpritePetRoom
@@ -833,7 +947,7 @@ site/                download page + APK deployment on Freebuff Sites
 
 ---
 
-## 9. Known limits (v1.2.0)
+## 10. Known limits (v1.3.0)
 
 - This build was compiled and its APK signature was checked, but it has not
   been run on a physical phone in this environment. Steps 1–11 above are the
@@ -859,7 +973,18 @@ device key default is compiled into the public APK/source for device
 - The relay keeps command history without automatic pruning; use it for a
   personal device, not as a public queue service.
 - The v1.1.0 source archive on the site predates this rule: it has no keys
-  (`AGENT_ACCESS.md` was written after it), and v1.1.1 archives skip the file.
+  (`AGENT_ACCESS.md` was written after it); v1.1.1+ archives skip the file.
+- The Agents section (v1.3.0) was compiled into the APK but has not been run on
+  a real phone here. Its two relay calls (`GET /phone/agents`, `POST
+  /phone/agents/{id}/enabled`) were tested live with curl, and the Workers
+  tests cover the same routes.
+- The agent registry keeps at most 50 agents. `lastUsedAt` is written on every
+  successful `/agent/*` call; the list is read from the Durable Object each
+  time (fine for a personal relay with a handful of agents).
+- The owner key is the Worker secret `AGENT_KEY`; rotate it with a new Worker
+  version and a new `secret_text` binding, then update
+  `relay/AGENT_ACCESS.md`. Agent keys cannot be rotated in place: make a new
+  agent and delete the old one.
 - Senses (v1.2.0) were compiled into the APK but have not been run on a real
   phone in this environment: screen capture consent, audio encode and camera
   capture need the on-device check above. `POST /phone/media`,

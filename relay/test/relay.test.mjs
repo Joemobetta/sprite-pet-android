@@ -2,10 +2,13 @@
 // Run: node --test relay/test/   (or: cd relay && npm test)
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import worker, { SpritePetRoom, validateCommand } from "../src/index.js";
 
-const AGENT_KEY = "test-agent-key";
+const OWNER_KEY = "test-owner-key"; // env.AGENT_KEY: owner/admin key
+const AGENT_KEY = "test-agent-key"; // key of a seeded agent, used on /agent/*
 const DEVICE_KEY = "test-device-key";
+const sha = (k) => createHash("sha256").update(k).digest("hex");
 
 /** In-memory stand-in for Durable Object storage (get/put/delete/list). */
 class FakeStorage {
@@ -49,8 +52,10 @@ class FakeStorage {
 
 function makeEnv(overrides = {}) {
   const storage = new FakeStorage();
+  // one enabled agent ("agent-1") whose key is AGENT_KEY; only its sha256 hash is stored
+  storage.map.set("ag:agent-1", { id: "agent-1", name: "Test Agent", hash: sha(AGENT_KEY), enabled: true, createdAt: 1000, lastUsedAt: null });
   const env = {
-    AGENT_KEY,
+    AGENT_KEY: OWNER_KEY,
     DEVICE_KEY,
     PAGE_HTML: "<!doctype html><title>Sprite Pet relay</title><h1>Sprite Pet relay</h1><p>page-marker</p>",
     RELAY: {
@@ -125,9 +130,13 @@ test("auth: agent and phone routes reject missing, wrong, or swapped keys", asyn
 
 test("auth: missing secrets on the worker give a clear 500", async () => {
   const { env } = makeEnv({ AGENT_KEY: "" });
-  const r = await callJson(env, "POST", "/agent/command", { key: AGENT_KEY, body: { deviceId: "android-1", action: "ping" } });
+  let r = await callJson(env, "POST", "/admin/agents", { key: "x", body: { name: "a" } });
   assert.equal(r.status, 500);
   assert.match(r.json.error, /AGENT_KEY/);
+  const e2 = makeEnv({ DEVICE_KEY: "" }).env;
+  r = await callJson(e2, "GET", "/phone/poll?deviceId=android-1", { key: "x" });
+  assert.equal(r.status, 500);
+  assert.match(r.json.error, /DEVICE_KEY/);
 });
 
 test("validation of actions and args", async () => {
@@ -507,4 +516,199 @@ test("sense actions: validation, media result attachment and media id", async ()
   // method checks for the new routes
   assert.equal((await callJson(env, "POST", "/agent/latest?deviceId=android-1&type=screen", { key: AGENT_KEY })).status, 405);
   assert.equal((await callJson(env, "GET", "/phone/media", { key: DEVICE_KEY })).status, 405);
+});
+
+test("agents: owner creates and lists, key works, unknown 401, hash stored only", async () => {
+  const { env, storage } = makeEnv();
+  const admin = (method, path, opts = {}) => callJson(env, method, path, { key: OWNER_KEY, ...opts });
+
+  // only the owner key may use /admin/*
+  assert.equal((await callJson(env, "POST", "/admin/agents", { body: { name: "Bogey" } })).status, 401);
+  assert.equal((await callJson(env, "POST", "/admin/agents", { key: AGENT_KEY, body: { name: "Bogey" } })).status, 401);
+  assert.equal((await callJson(env, "POST", "/admin/agents", { key: DEVICE_KEY, body: { name: "Bogey" } })).status, 401);
+  assert.equal((await callJson(env, "GET", "/admin/agents", { key: AGENT_KEY })).status, 401);
+  assert.equal((await callJson(env, "GET", "/admin/agents", { key: DEVICE_KEY })).status, 401);
+  const noKey = await callJson(env, "GET", "/admin/agents", { key: AGENT_KEY });
+  assert.equal(noKey.json.ok, false);
+  assert.equal(noKey.json.error, "owner key only");
+
+  // validation
+  assert.equal((await admin("POST", "/admin/agents", { body: {} })).status, 400);
+  assert.equal((await admin("POST", "/admin/agents", { body: { name: "   " } })).status, 400);
+  assert.equal((await admin("POST", "/admin/agents", { body: { name: "x".repeat(65) } })).status, 400);
+  assert.equal((await admin("PUT", "/admin/agents")).status, 405);
+
+  // create returns the plain key once, with a clear note
+  const created = await admin("POST", "/admin/agents", { body: { name: "  Bogey  " } });
+  assert.equal(created.status, 200);
+  assert.equal(created.json.ok, true);
+  assert.equal(created.json.name, "Bogey");
+  assert.ok(created.json.id);
+  assert.match(created.json.key, /^spk_agent_[0-9a-f]{48}$/);
+  assert.match(created.json.note, /Copy this key now/);
+  const key = created.json.key;
+
+  // storage keeps the sha256 hash only, never the plain key
+  const rec = await storage.get("ag:" + created.json.id);
+  assert.equal(rec.hash, sha(key));
+  assert.equal(rec.name, "Bogey");
+  assert.equal(rec.enabled, true);
+  assert.ok(rec.createdAt > 0);
+  assert.equal(rec.lastUsedAt, null);
+  assert.ok(!JSON.stringify(rec).includes(key), "plain key must not be stored");
+
+  // list shows the fields the owner needs, never the key or its hash
+  const list = await admin("GET", "/admin/agents");
+  assert.equal(list.status, 200);
+  assert.equal(list.json.ok, true);
+  assert.equal(list.json.agents.length, 2);
+  const row = list.json.agents.find((a) => a.id === created.json.id);
+  assert.equal(row.name, "Bogey");
+  assert.equal(row.enabled, true);
+  assert.equal(row.lastUsedAt, null);
+  const raw = JSON.stringify(list.json);
+  assert.ok(!raw.includes(key) && !raw.includes(rec.hash) && !raw.includes('"hash"'), "list must not leak keys or hashes");
+
+  // the new agent's key works on /agent/*
+  const cmds = await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key });
+  assert.equal(cmds.status, 200);
+  const cmd = await callJson(env, "POST", "/agent/command", { key, body: { deviceId: "android-1", action: "ping" } });
+  assert.equal(cmd.status, 200);
+  assert.equal(cmd.json.status, "queued");
+  assert.equal((await callJson(env, "POST", "/agent/command", { key, body: { deviceId: "android-1", action: "dance" } })).status, 400);
+
+  // unknown keys, the owner key, the device key and the seeded agent key rules
+  assert.equal((await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key: "spk_agent_unknown" })).status, 401);
+  assert.equal((await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key: OWNER_KEY })).status, 401);
+  assert.equal((await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key: DEVICE_KEY })).status, 401);
+  const unknown = await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key: "spk_agent_unknown" });
+  assert.equal(unknown.json.ok, false);
+  assert.match(unknown.json.error, /unknown/);
+
+  // many agents at once: a second key does not disturb the first
+  const second = await admin("POST", "/admin/agents", { body: { name: "Scout" } });
+  assert.equal(second.status, 200);
+  assert.notEqual(second.json.key, key);
+  assert.equal((await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key })).status, 200);
+  assert.equal((await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key: second.json.key })).status, 200);
+});
+
+test("agents: lastUsedAt updates on successful agent calls only", async () => {
+  const { env, storage } = makeEnv();
+  const rec0 = await storage.get("ag:agent-1");
+  assert.equal(rec0.lastUsedAt, null);
+
+  // reads and commands both count as use
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: AGENT_KEY })).status, 200);
+  const t1 = (await storage.get("ag:agent-1")).lastUsedAt;
+  assert.ok(t1 > 0);
+
+  await new Promise((r) => setTimeout(r, 8));
+  assert.equal((await callJson(env, "POST", "/agent/command", { key: AGENT_KEY, body: { deviceId: "android-1", action: "ping" } })).status, 200);
+  const t2 = (await storage.get("ag:agent-1")).lastUsedAt;
+  assert.ok(t2 > t1, "lastUsedAt must move forward");
+
+  // unknown key does nothing
+  await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: "spk_agent_nope" });
+  assert.equal((await storage.get("ag:agent-1")).lastUsedAt, t2);
+
+  // the list shows the updated lastUsedAt, but not the hash
+  const list = await callJson(env, "GET", "/admin/agents", { key: OWNER_KEY });
+  const row = list.json.agents.find((a) => a.id === "agent-1");
+  assert.equal(row.lastUsedAt, t2);
+  assert.equal(row.hash, undefined);
+  assert.equal(row.key, undefined);
+});
+
+test("agents: disable and enable one agent from admin and from the phone, delete", async () => {
+  const { env } = makeEnv();
+  const owner = (method, path, opts = {}) => callJson(env, method, path, { key: OWNER_KEY, ...opts });
+  const phone = (method, path, opts = {}) => callJson(env, method, path, { key: DEVICE_KEY, ...opts });
+
+  const a = await owner("POST", "/admin/agents", { body: { name: "Bogey" } });
+  const b = await owner("POST", "/admin/agents", { body: { name: "Scout" } });
+  const keyA = a.json.key, keyB = b.json.key, idA = a.json.id, idB = b.json.id;
+
+  // a fresh agent works
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyA })).status, 200);
+
+  // admin toggle: switch A off, B stays on
+  assert.equal((await owner("POST", `/admin/agents/${idA}/enabled`, { body: { enabled: "no" } })).status, 400);
+  assert.equal((await owner("POST", `/admin/agents/nope/enabled`, { body: { enabled: false } })).status, 404);
+  let r = await owner("POST", `/admin/agents/${idA}/enabled`, { body: { enabled: false } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.enabled, false);
+  assert.equal(r.json.name, "Bogey");
+
+  // disabled agent: 403 with the exact error, on every /agent/* route
+  r = await callJson(env, "POST", "/agent/command", { key: keyA, body: { deviceId: "android-1", action: "ping" } });
+  assert.equal(r.status, 403);
+  assert.deepEqual(r.json, { ok: false, error: "agent disabled" });
+  for (const path of ["/agent/state?deviceId=android-1", "/agent/commands?deviceId=android-1", "/agent/latest?deviceId=android-1&type=screen"]) {
+    assert.equal((await callJson(env, "GET", path, { key: keyA })).status, 403, path);
+  }
+
+  // other agents are untouched
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyB })).status, 200);
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: AGENT_KEY })).status, 200);
+
+  // the commands list shows A disabled and B enabled, without secrets
+  const listed = await owner("GET", "/admin/agents");
+  assert.equal(listed.json.agents.find((x) => x.id === idA).enabled, false);
+  assert.equal(listed.json.agents.find((x) => x.id === idB).enabled, true);
+  assert.ok(!JSON.stringify(listed.json).includes(keyA));
+  assert.ok(!JSON.stringify(listed.json).includes(keyB));
+
+  // phone view: list with the device key, same fields, no keys/hashes
+  assert.equal((await phone("GET", "/phone/agents")).status, 200);
+  assert.equal((await callJson(env, "GET", "/phone/agents", { key: OWNER_KEY })).status, 401);
+  assert.equal((await callJson(env, "GET", "/phone/agents")).status, 401);
+  const pList = await phone("GET", "/phone/agents");
+  assert.equal(pList.json.agents.find((x) => x.id === idA).enabled, false);
+  assert.equal(pList.json.agents.find((x) => x.id === idA).name, "Bogey");
+  assert.ok(pList.json.agents.every((x) => "lastUsedAt" in x && !("hash" in x) && !("key" in x)));
+  assert.ok(!JSON.stringify(pList.json).includes(keyA) && !JSON.stringify(pList.json).includes(sha(keyA)));
+
+  // phone toggle: switch A back on with the device key
+  r = await phone("POST", `/phone/agents/${idA}/enabled`, { body: { enabled: true } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.enabled, true);
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyA })).status, 200);
+
+  // phone toggle off again, then confirm only A is affected
+  r = await phone("POST", `/phone/agents/${idA}/enabled`, { body: { enabled: false } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.enabled, false);
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyA })).status, 403);
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyB })).status, 200);
+  assert.equal((await phone("POST", `/phone/agents/${idA}/enabled`, { body: {} })).status, 400);
+  assert.equal((await phone("POST", "/phone/agents/nope/enabled", { body: { enabled: false } })).status, 404);
+
+  // the device key cannot create or delete agents
+  r = await phone("POST", "/phone/agents", { body: { name: "Sneaky" } });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.ok, false);
+  r = await phone("DELETE", `/phone/agents/${idA}`);
+  assert.equal(r.status, 403);
+  r = await callJson(env, "DELETE", `/admin/agents/${idA}`, { key: DEVICE_KEY });
+  assert.equal(r.status, 401);
+  r = await callJson(env, "POST", "/admin/agents", { key: DEVICE_KEY, body: { name: "Sneaky" } });
+  assert.equal(r.status, 401);
+  assert.equal((await phone("GET", "/phone/agents")).json.agents.length, 3);
+  assert.ok((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyA })).status !== 200);
+
+  // owner deletes A: its key stops working, B stays
+  r = await owner("DELETE", `/admin/agents/${idA}`);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.deleted, true);
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyA })).status, 401);
+  assert.equal((await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: keyB })).status, 200);
+  assert.equal((await owner("DELETE", `/admin/agents/${idA}`)).status, 404);
+  const names = (await owner("GET", "/admin/agents")).json.agents.map((x) => x.name);
+  assert.deepEqual(names.sort(), ["Scout", "Test Agent"]);
+
+  // phone cannot delete either, and unknown admin paths are 404
+  assert.equal((await phone("DELETE", `/phone/agents/${idB}`)).status, 403);
+  assert.equal((await owner("DELETE", "/admin/nope")).status, 404);
+  assert.equal((await owner("GET", "/admin/agents/x/enabled")).status, 405);
 });
