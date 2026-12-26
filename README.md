@@ -1,2 +1,695 @@
-# sprite-pet-android
-Sprite Pet: floating pixel-art sprite overlay for Android with a local HTTP control API
+# Sprite Pet (Android)
+
+By Mobetta (Joegetta Mobetta LLC). Version 1.1.0.
+
+Sprite Pet puts an animated pixel-art sprite on top of all other apps. The sprite
+wanders a little, can be dragged with a finger, and reacts when you tap it. It
+can talk with a small speech bubble. A local HTTP API lets an AI agent on your
+laptop change the animation, move the sprite, make it talk, hide it, or load a
+new sprite pack.
+
+No accounts. No cloud is needed for the core feature. Network is used only by
+`POST /pack` (downloads a sprite pack from a URL you give it) and, if you turn
+it on, the optional **cloud relay** (section 5) so a remote agent can drive the
+sprite from anywhere. The relay is **off by default**.
+
+- Package: `com.mobetta.spritepet`
+- Min Android: 8.0 (API 26). Target: Android 15 (API 35).
+- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.1.0, 3,287,956 bytes)
+- Phone download link: <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk>
+- Relay Worker: <https://sprite-pet-relay.joemobetta.com> (Cloudflare Worker + SQLite Durable Object)
+  (simple download page: <https://sprite-pet-9ydjfp.freebuff.site/>)
+- Tested phone: Samsung Galaxy S21 FE, One UI 8 (Android 15), not rooted.
+
+---
+
+## 1. Install on the Samsung Galaxy S21 FE
+
+### Option A: open the link on the phone (no PC needed)
+
+1. Open <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk> in the
+   phone browser to download the APK directly (or open
+   <https://sprite-pet-9ydjfp.freebuff.site/> and tap the button).
+2. Open the file with **My Files** on the phone.
+3. Android asks to allow installs from that app. Tap **Settings**, turn on
+   **Allow from this source**, go back, tap **Install**.
+4. If Play Protect shows a warning for an unknown app, tap **More details** >
+   **Install anyway**. This is normal for a debug-signed APK.
+
+### Option B: install with adb from the Ubuntu laptop
+
+```bash
+# USB debugging must be on: Settings > About phone > Software information >
+# tap "Build number" 7 times, then Settings > Developer options > USB debugging
+adb devices                 # accept the prompt on the phone
+adb install -r dist/sprite-pet-debug.apk
+```
+
+If `adb` says `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, uninstall the old copy first:
+`adb uninstall com.mobetta.spritepet`.
+
+### First run: give the "Appear on top" permission
+
+The overlay needs the special permission **Appear on top** (also called
+"Display over other apps").
+
+1. Open **Sprite Pet**.
+2. Tap **Open "Appear on top" settings**. On Samsung this opens the
+   **Special access > Appear on top** screen.
+3. Turn on **Sprite Pet** (or the toggle on the list page). Go back.
+4. On Android 13+ the app also asks for notification permission. Allow it, so
+   the ongoing notification (with the **Stop** button) is visible.
+
+Manual path on One UI 8: **Settings > Apps > (three dots) Special access >
+Appear on top > Sprite Pet > Allow**. Or **Settings > Apps > Sprite Pet >
+Appear on top**.
+
+### Start and stop
+
+- Tap **Start overlay**. A blue blob appears on top of everything. A low-priority
+  notification "Sprite Pet" appears with a **Stop** action.
+- Tap **Stop overlay** in the app, or the **Stop** action on the notification, to
+  hide the sprite and stop the service.
+- If One UI kills the service in the background, add Sprite Pet to
+  **Settings > Battery > Background usage limits > Never sleeping apps**.
+
+---
+
+## 2. What the app does
+
+- **Foreground service** (`SpriteService`) owns an overlay window. Window type
+  `TYPE_APPLICATION_OVERLAY`, format `TRANSLUCENT`, flag `FLAG_NOT_FOCUSABLE`
+  (it never takes keyboard focus), so you can keep typing in other apps.
+- **Sprite view** (`PetView`) draws one frame at a time from the sheet PNG and
+  scales it with nearest-neighbour filtering, so pixel art stays crisp. A
+  Choreographer frame clock advances frames at the animation's `fps`.
+- **Behaviour**: the sprite nearby wanders left and right (walk animation),
+  pauses (idle animation), can be dragged with a finger, and a tap plays
+  `react` once, then returns to idle.
+- **Speech bubble**: a rounded box above the sprite, shown for a few seconds.
+- **Sprite packs**: built-in placeholder pack, picked from the phone with the
+  system file picker (SAF), or downloaded with `POST /pack`. The active pack is
+  stored in the app's private files dir (`files/packs/<id>/`).
+- **Local API**: HTTP server on `0.0.0.0:8790`, started together with the
+  overlay. It runs only while the overlay service runs and the **Run the local
+  API** switch is on (switch is on by default).
+
+### Main screen (one page)
+
+| Item | What it does |
+| --- | --- |
+| Status card | Appear on top granted?, service running?, API status, active pack |
+| Open "Appear on top" settings | Opens the special-access screen |
+| Start overlay / Stop overlay | Starts or stops the service |
+| Run the local API switch | Starts or stops the HTTP server with the overlay |
+| API key + Copy API key | Random key made on first run (copied to clipboard) |
+| Pick pack (sprite.json + sheet.png) | System file picker; select both files together, or one after the other |
+| Sprite size slider | 16–320 dp, applies live |
+| **Relay (cloud agents)** switch | Turns the relay poller on/off (off by default); runs with the overlay service |
+| Relay URL / Device id / Device key | Saved relay settings; tap **Save relay settings** to apply and restart the poller |
+| Relay status line | `Relay: off`, `Relay: connecting…`, `Relay: connected, last poll HH:MM:SS`, or `Relay: error (…) HH:MM:SS` |
+| Test buttons | Say "hi", Play react, Move left, Move right |
+
+---
+
+## 3. Sprite pack format
+
+A pack is two files in one folder (or any folder or URL base):
+
+```
+my-pack/
+  sheet.png     sprite sheet, transparent background, plain horizontal grid
+  sprite.json   describes the grid and the animations
+```
+
+### `sprite.json`
+
+```json
+{
+  "name": "hero",
+  "image": "sheet.png",
+  "frameWidth": 32,
+  "frameHeight": 32,
+  "scale": 3,
+  "animations": {
+    "idle":  { "row": 0, "frames": 4, "fps": 6,  "loop": true },
+    "walk":  { "row": 1, "frames": 6, "fps": 10, "loop": true },
+    "react": { "row": 2, "frames": 4, "fps": 10, "loop": false }
+  }
+}
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | no | Pack name shown in the app and in `/state`. Default `"unnamed"`. |
+| `image` | no | Sheet file name, relative to `sprite.json` when downloaded. Default `"sheet.png"`. |
+| `frameWidth`, `frameHeight` | **yes** | Size of one frame in pixels. The sheet is a grid of frames with no spacing. |
+| `scale` | no | Display scale. Default `3`. On-screen width in dp = `frameWidth * scale`. |
+| `animations` | no | Map of animation name to animation object. |
+
+Animation object:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `row` | no | Row in the sheet, 0-based from the top. Default `0`. |
+| `frames` | no | A number = count of frames from the left of the row (default: whole row). Or a list of column indices, e.g. `[0, 2, 3]`, to pick single frames from the row. |
+| `fps` | no | Frames per second, 1–60. Default `8`. |
+| `loop` | no | `true` = repeat, `false` = play once then return to idle. Default `true`. |
+
+How the grid is read: `columns = sheetWidth / frameWidth`,
+`rows = sheetHeight / frameHeight`, frames are numbered left to right, top to
+bottom. The sheet may have empty cells in the last row.
+
+### Rules and fallbacks (tolerant parsing)
+
+- `frameWidth` and `frameHeight` must be positive and fit inside the sheet;
+  anything else is rejected with a clear error.
+- A missing animation **falls back to `idle`**. Missing `idle` falls back to the
+  first animation in the file, then to a single static frame.
+- `idle` always loops. `react` always plays once, even if the file says
+  `"loop": true`, then returns to idle. Any other animation with
+  `"loop": false` also plays once and returns to idle.
+- Animation names are case-insensitive. Out-of-range `row`, `fps` and `frames`
+  values are clamped. Invalid column indices in a `frames` list are skipped.
+- A downloaded sheet is capped at **5 MB**, `sprite.json` at 256 KB. A pack
+  picked from the phone uses the same limits.
+- Only the active pack and the built-in pack are kept; older packs are deleted
+  when a new one is installed.
+
+### Built-in placeholder pack
+
+At first run the app draws a 16x16 blob character in code and writes it to
+`files/packs/builtin/` as `sheet.png` + `sprite.json` (6 columns x 3 rows,
+`scale` 4, so it is 64 dp wide):
+
+- row 0: `idle`, 4 frames, 6 fps, loop
+- row 1: `walk`, 6 frames, 10 fps, loop
+- row 2: `react`, 4 frames, 10 fps, once
+
+The app works with this pack before any art is loaded. The built-in pack is
+always kept in `files/packs/builtin/`; the app does not offer a button to switch
+back to it, so keep your own pack close if you want to return to the blob.
+
+### Microsprite sheets
+
+A plain horizontal-grid sheet exported from <https://microsprite.com/editor> fits
+the format directly: set `frameWidth`/`frameHeight` to the cell size, give each
+row one animation, and count the frames per row.
+
+### Loading a pack from the phone
+
+Tap **Pick pack (sprite.json + sheet.png)**. In the file picker select both
+files (or one first, then the other when asked). No broad storage permission is
+used: the system picker gives the app one-time read access to the two files.
+The pack is validated, copied into the app files dir, and set active. Its default
+size (`frameWidth * scale` dp) is applied.
+
+---
+
+## 4. Local API
+
+- Listens on `0.0.0.0:8790` (TCP, HTTP/1.1) while the overlay service runs and
+  the **Run the local API** switch is on.
+- Every request needs `Authorization: Bearer <key>` **except** `GET /ping`.
+- The key is random (40 hex characters), made on first run, and shown in the
+  app with a **Copy API key** button.
+- Request and response bodies are JSON (`Content-Type: application/json`).
+- Errors look like `{"ok":false,"error":"..."}` with a clear HTTP code.
+
+### Getting a curl to the phone (no Wi-Fi setup needed)
+
+```bash
+# USB cable, USB debugging on
+adb forward tcp:8790 tcp:8790
+
+export KEY='paste the key from the app here'
+curl -s http://127.0.0.1:8790/ping
+```
+
+`adb forward` makes `127.0.0.1:8790` on the laptop reach port 8790 on the phone.
+If the phone and laptop are on the same Wi-Fi and the network allows it, you can
+also use the phone's Wi-Fi IP directly: `http://<phone-ip>:8790/...`.
+
+Set a short helper for the examples below:
+
+```bash
+API=http://127.0.0.1:8790
+AUTH="Authorization: Bearer $KEY"
+```
+
+### Endpoints
+
+#### GET /ping (no auth)
+
+```bash
+curl -s $API/ping
+```
+
+```json
+{"ok":true,"app":"sprite-pet","version":"1.1.0"}
+```
+
+#### GET /state
+
+Active pack name, source, current animation, sprite position (top-left, in
+screen pixels), size, visibility, bubble text.
+
+```bash
+curl -s -H "$AUTH" $API/state
+```
+
+```json
+{
+  "ok": true, "app": "sprite-pet", "version": "1.1.0",
+  "pack": "builtin-blob", "packSource": "builtin",
+  "animation": "idle",
+  "x": 745, "y": 1490,
+  "sizeDp": 64, "widthPx": 192, "heightPx": 192,
+  "visible": true,
+  "bubble": "", "bubbleRemainingMs": 0,
+  "screen": {"width": 1080, "height": 2400},
+  "api": {"running": true, "port": 8790}
+}
+```
+
+`x` and `y` are the top-left corner of the **sprite** in screen pixels.
+`packSource` is `builtin`, `device`, or the URL of the downloaded sheet.
+
+#### POST /anim — `{"name": "..."}`
+
+Switch the animation.
+
+- `idle` — idle animation, wandering resumes (walk pauses).
+- `walk` — walk animation in place; wandering stops until another command.
+- `react` — play once, then return to idle (wandering resumes).
+- Any other name defined in the pack — plays that animation. If it has
+  `loop:false` it plays once, then returns to idle.
+- If the pack has no `walk` or `react`, the app falls back to idle.
+
+```bash
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name":"walk"}' $API/anim
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name":"react"}' $API/anim
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name":"idle"}' $API/anim
+```
+
+```json
+{"ok":true,"animation":"walk"}
+```
+
+Unknown name: HTTP 400
+`{"ok":false,"error":"unknown animation 'dance'","available":["idle","walk","react"]}`
+
+#### POST /say — `{"text": "...", "seconds": 3}`
+
+Show a speech bubble above the sprite for a few seconds.
+
+- `text`: required, 1–200 characters.
+- `seconds`: optional, 0.5–60. Default 3.5.
+
+```bash
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"text":"hi, I am your sprite"}' $API/say
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"text":"on my way","seconds":5}' $API/say
+```
+
+```json
+{"ok":true,"text":"hi, I am your sprite","seconds":3.5}
+```
+
+#### POST /move — `{"x": 400, "y": 900}` or `{"dx": 60, "dy": -40}`
+
+Move the sprite. `x`/`y` are absolute screen pixels (top-left of the sprite);
+`dx`/`dy` are relative pixels. Do not mix both forms. Values are clamped so the
+sprite and its bubble stay on screen; the reply has the final position.
+
+```bash
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"x":540,"y":1200}' $API/move
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"dx":80,"dy":0}' $API/move
+```
+
+```json
+{"ok":true,"x":540,"y":1200}
+```
+
+#### POST /size — `{"dp": 96}`
+
+Set the sprite width in dp (16–320). Values outside the range are clamped. The
+height follows the frame aspect ratio.
+
+```bash
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"dp":96}' $API/size
+```
+
+```json
+{"ok":true,"sizeDp":96}
+```
+
+#### POST /show and POST /hide
+
+Show or hide the overlay. While hidden, the sprite does not wander, but the
+service and API keep running.
+
+```bash
+curl -s -X POST -H "$AUTH" $API/hide
+curl -s -X POST -H "$AUTH" $API/show
+```
+
+```json
+{"ok":true,"visible":false}
+```
+
+#### POST /pack — `{"baseUrl": "..."}` or `{"jsonUrl": "...", "sheetUrl": "..."}`
+
+Download a pack, validate it, set it active, and return its parsed summary.
+
+- `baseUrl`: folder URL. The app downloads `<baseUrl>/sprite.json` and then the
+  image named in `image` (or `sheet.png`) from the same folder.
+- `jsonUrl` (+ optional `sheetUrl`): direct URLs. If `sheetUrl` is omitted the
+  image URL is resolved from `image` relative to `jsonUrl`.
+- Limits: sheet 5 MB, JSON 256 KB. Only `http` and `https` are allowed.
+  Downloads need a reachable URL: from a phone, `http://127.0.0.1:...` is the
+  phone itself, so use the laptop's LAN IP or an `adb reverse` port.
+
+```bash
+# folder with sprite.json + sheet.png
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"baseUrl":"http://192.168.1.20:8000/packs/hero/"}' $API/pack
+
+# two direct URLs
+curl -s -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"jsonUrl":"http://192.168.1.20:8000/hero/sprite.json","sheetUrl":"http://192.168.1.20:8000/hero/sheet.png"}' $API/pack
+```
+
+Quick local test with a folder on the laptop (same Wi-Fi):
+
+```bash
+# on the laptop, in the folder that holds packs/hero/
+python3 -m http.server 8000
+```
+
+```json
+{
+  "ok": true,
+  "pack": {
+    "name": "hero", "frameWidth": 32, "frameHeight": 32, "scale": 3,
+    "sheetWidth": 192, "sheetHeight": 96, "columns": 6, "rows": 3,
+    "defaultSizeDp": 96,
+    "animations": {
+      "idle":  {"row": 0, "frames": 4, "fps": 6, "loop": true},
+      "walk":  {"row": 1, "frames": 6, "fps": 10, "loop": true},
+      "react": {"row": 2, "frames": 4, "fps": 10, "loop": false}
+    }
+  },
+  "source": "http://192.168.1.20:8000/hero/sheet.png"
+}
+```
+
+### Error codes
+
+| Code | When |
+| --- | --- |
+| 400 | Bad JSON, missing or wrong field, unknown animation, bad pack (frame size, image, URLs) |
+| 401 | Missing or wrong `Authorization: Bearer <key>` |
+| 404 | Unknown path |
+| 405 | Wrong method, e.g. `GET /anim` |
+| 413 | Request body over 64 KB, or download too large |
+| 431 | Request headers too large |
+| 500 | Unexpected internal error |
+| 502 | Pack download failed (network error, non-2xx answer) |
+| 503 | Service is stopping or did not answer in time |
+
+Example 401:
+
+```json
+{"ok":false,"error":"unauthorized","hint":"Send header: Authorization: Bearer <api key>"}
+```
+
+---
+
+## 5. Cloud relay (v1.1.0) — drive the phone from anywhere
+
+A cloud agent (for example Bogey) cannot reach `localhost:8790` on the phone.
+The relay is a small Cloudflare Worker (`sprite-pet-relay`) with one SQLite
+Durable Object. Agents queue commands with the **agent key**; the phone polls
+for them with the **device key**, runs them with the same overlay code as the
+local API, posts the result back and reports its state.
+
+- URL: **<https://sprite-pet-relay.joemobetta.com>** (also `/health` and `/` for
+the browser test page)
+- Source: [`relay/`](relay/) (`relay/src/index.js`, `relay/setup-page.html`,
+  `relay/test/relay.test.mjs`)
+- Storage: Durable Object `SpritePetRoom` (SQLite), namespace id
+  `3d42d493148d443da3c6fc93b27064de`; queue, command records (last 200+ kept),
+  last state and last-seen time per device.
+- Note: `sprite-pet-relay.smokeys328.workers.dev` returned Cloudflare error 1042
+  because workers.dev routing is off for API-deployed Workers on this account.
+  The Worker is published on the `sprite-pet-relay.joemobetta.com` hostname
+  instead. (To use the workers.dev URL: Cloudflare dashboard > Workers & Pages >
+  `sprite-pet-relay` > Settings > Domains & Routes > enable `workers.dev`.)
+
+### The two keys (never in this repo)
+
+The Worker has two secrets, set as Worker version bindings:
+
+| Secret | Who uses it | Header |
+| --- | --- | --- |
+| `AGENT_KEY` (`spk_agent_…`) | agents such as Bogey, and the browser test page | `Authorization: Bearer <agent key>` on `/agent/*` |
+| `DEVICE_KEY` (`spk_device_…`) | the phone app only | `Authorization: Bearer <device key>` on `/phone/*` |
+
+Joseph gets both values from Buffy's handoff message for this piece (they are
+kept outside the repo). Copy the agent key into Bogey's secrets/config, and
+paste the device key once into the app's **Device key** field. Swapping the
+keys does not work: `/agent/*` only accepts the agent key and `/phone/*` only
+the device key (both return 401 otherwise). To rotate a key, create a new
+Worker version with a new `secret_text` binding of the same name.
+
+### Setup on the phone (first connection)
+
+1. Install the new APK (v1.1.0) from
+   <https://sprite-pet-9ydjfp.freebuff.site/>. Settings from v1.0.0 are kept.
+2. Open **Sprite Pet** and tap **Open "Appear on top" settings**; turn on
+   **Sprite Pet**, then go back.
+3. Tap **Start overlay** (the sprite appears and the overlay service runs).
+4. In the **Relay (cloud agents)** section, paste the **Device key**
+   (`spk_device_…`). The **Relay URL** is already
+   `https://sprite-pet-relay.joemobetta.com` and **Device id** is `android-1`;
+   change them only if you need to.
+5. Turn on **Connect to the relay** and tap **Save relay settings**. The status
+   line turns `Relay: connected, last poll HH:MM:SS`. If it shows
+   `Relay: error (…)`, check the device key and the phone's internet connection.
+
+The relay poller runs inside the overlay service: it starts with the overlay
+(when the switch is on), polls every 2 s (uses `pollAfterMs` from the Worker,
+backs off to 10 s on errors), posts the state after each command and a
+heartbeat every 60 s, and stops when the overlay stops. The local API is
+unchanged.
+
+### Worker endpoints
+
+All error replies are JSON: `{"ok":false,"error":"…"}` with a clear HTTP code
+(400 bad input, 401 bad key, 403 wrong device, 404 unknown, 405 wrong method,
+429 queue full at 50, 500 storage error).
+
+| Method and path | Key | Body / query | Result |
+| --- | --- | --- | --- |
+| `GET /health` | none | — | `{"ok":true,"service":"sprite-pet-relay"}` |
+| `GET /` | none | — | HTML test page (agent key is typed in the page, never stored on the server) |
+| `POST /agent/command` | agent | `{deviceId, action, args}` | `{"ok":true,"id":"…","status":"queued"}` |
+| `GET /agent/state?deviceId=…` | agent | — | `online`, `lastSeenAt`, `state`, `stateReportedAt`, `pendingCommands` |
+| `GET /agent/commands?deviceId=…&limit=20` or `?id=…` | agent | — | recent commands (newest first) with `status` `queued`/`taken`/`done`/`error`, `result` or `error`, timestamps |
+| `GET /phone/poll?deviceId=…` | device | — | up to 20 commands, marks them `taken`; includes `pending`, `pollAfterMs` |
+| `POST /phone/result` | device | `{deviceId, id, ok, result}` or `{deviceId, id, ok:false, error}` | `status` `done`/`error`; repeats are accepted as `duplicate` |
+| `POST /phone/state` | device | `{deviceId, state}` | stores the last state and marks the device seen |
+
+Actions are the same as the local API: `ping`, `state`, `anim {name}`, `say {text, seconds?}`,
+`move {x?, y?, dx?, dy?}`, `size {dp}`, `show`, `hide`, `pack {baseUrl}` (or `{jsonUrl, sheetUrl}`).
+Validation matches the local API: `say` text 1–200 chars, `seconds` > 0, `anim` name ≤ 64,
+`move` either x/y or dx/dy, `size` dp > 0, `pack` an http(s) URL.
+
+### Curl examples
+
+```bash
+RELAY=https://sprite-pet-relay.joemobetta.com
+export AGENT_KEY='spk_agent_…'      # from the handoff message
+DEVICE_KEY='spk_device_…'           # from the handoff message
+A="Authorization: Bearer $AGENT_KEY"
+```
+
+**Make the sprite say something (the one command Bogey runs):**
+
+```bash
+curl -s -X POST https://sprite-pet-relay.joemobetta.com/agent/command \
+  -H "Authorization: Bearer $AGENT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"say","args":{"text":"Hello from Bogey","seconds":4}}'
+```
+
+Reply: `{"ok":true,"id":"<uuid>","status":"queued"}`. Within ~2 s the phone runs
+it and shows the bubble; the command's status becomes `done`.
+
+```bash
+# other commands
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"anim","args":{"name":"react"}}'
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"move","args":{"dx":80,"dy":0}}'
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"size","args":{"dp":96}}'
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"ping"}'
+
+# phone state as the agent sees it (online = polled within 45 s)
+curl -s -H "$A" "$RELAY/agent/state?deviceId=android-1"
+# recent commands and their status / result
+curl -s -H "$A" "$RELAY/agent/commands?deviceId=android-1&limit=10"
+curl -s -H "$A" "$RELAY/agent/commands?id=<uuid>"
+
+# what the phone app does (device key)
+curl -s -H "Authorization: Bearer $DEVICE_KEY" "$RELAY/phone/poll?deviceId=android-1"
+curl -s -X POST $RELAY/phone/result -H "Authorization: Bearer $DEVICE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","id":"<uuid>","ok":true,"result":{"ok":true}}'
+```
+
+### Browser test page
+
+Open <https://sprite-pet-relay.joemobetta.com/> on a laptop, paste the agent
+key, and press **Say it** / **Play react** / **Get state** / **Recent commands**.
+The key stays in the browser (`localStorage`) and is sent as the Bearer header;
+the page itself contains no keys. Server-side state is never returned by `/`.
+
+### Worker tests and deploy
+
+```bash
+cd relay
+node --test test/*.test.mjs    # 12 tests: auth, validation, queue, poll/result, state, errors
+```
+
+The tests use an in-memory stand-in for Durable Object storage and call the
+Worker's `fetch` directly (`relay/test/relay.test.mjs`). `relay/wrangler.toml`
+has the binding layout for a manual `wrangler deploy` (bindings: `RELAY`,
+`AGENT_KEY`, `DEVICE_KEY`, `PAGE_HTML`; `new_sqlite_classes = ["SpritePetRoom"]`).
+The live Worker is the minified ESM build of `relay/src/index.js` deployed as a
+Cloudflare Worker version with those bindings and secret values (kept out of
+this repo). `PAGE_HTML` holds `relay/setup-page.html`.
+
+---
+
+## 6. Test on the phone
+
+1. Install the APK and open the app. The status card shows
+   **Appear on top: granted** after you allow it.
+2. Tap **Start overlay**. The blue blob shows on top of the home screen and
+   other apps. The notification shows "Sprite Pet" with **Stop**.
+3. Watch it for a few seconds: it pauses (idle), then walks left or right for a
+   short while, then pauses again.
+4. Drag it with a finger: it follows and stays on screen.
+5. Tap it: it plays the jump reaction once, then goes back to idle.
+6. Tap **Say "hi"**: a speech bubble shows above it for a few seconds.
+7. **Play react**, **Move left**, **Move right**, and the size slider: the sprite
+   reacts, moves, and changes size live.
+8. Open another app (for example Settings or Chrome). The sprite stays on top
+   and touches in the other app still work.
+9. Tap **Stop** on the notification. The sprite disappears and the status shows
+   **Overlay service: stopped**.
+10. API test from the laptop:
+
+```bash
+adb forward tcp:8790 tcp:8790
+API=http://127.0.0.1:8790
+KEY='<key from the app>'
+AUTH="Authorization: Bearer $KEY"
+
+curl -s $API/ping
+curl -s -H "$AUTH" $API/state
+curl -s -H "$AUTH" -H "Content-Type: application/json" -d '{"text":"hello from the laptop"}' $API/say
+curl -s -H "$AUTH" -H "Content-Type: application/json" -d '{"name":"react"}' $API/anim
+curl -s -H "$AUTH" -H "Content-Type: application/json" -d '{"x":300,"y":900}' $API/move
+curl -s -H "$AUTH" -H "Content-Type: application/json" -d '{"dp":110}' $API/size
+curl -s -X POST -H "$AUTH" $API/hide
+curl -s -X POST -H "$AUTH" $API/show
+# without a key: must return 401
+curl -s -i $API/state
+```
+
+11. Pack test: serve a folder with `sprite.json` + `sheet.png`, then
+    `POST /pack` with `baseUrl` (see above). The sprite switches to the new
+    pack and the app shows the new pack name. You can also test the phone file
+    picker with **Pick pack**.
+
+---
+
+## 7. Build from source
+
+Requirements: JDK 17, Android SDK (platform 35, build-tools 35.0.0), Gradle 8.9
+(the repo has no Gradle wrapper; use Gradle 8.9 or Android Studio).
+
+```bash
+export JAVA_HOME=/path/to/jdk17
+export ANDROID_HOME=/path/to/android-sdk
+gradle assembleDebug
+# result: app/build/outputs/apk/debug/app-debug.apk
+cp app/build/outputs/apk/debug/app-debug.apk dist/sprite-pet-debug.apk
+```
+
+Command-line tools + SDK used for the shipped APK (installed in the user's home,
+not in the repo):
+
+```bash
+sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+```
+
+Project layout:
+
+```
+app/src/main/AndroidManifest.xml
+app/src/main/java/com/mobetta/spritepet/
+  MainActivity.kt    single-screen UI, SAF pack picker, relay settings
+  SpriteService.kt   foreground service, overlay window, wandering, API actions, relay loop
+  PetView.kt         sprite + speech bubble drawing, nearest-neighbour, frame clock, touch
+  SpritePack.kt      sprite.json parser + animation fallbacks
+  PackStore.kt       pack storage in files dir, active pack, prefs, API key, relay settings
+  BuiltinArt.kt      placeholder 16x16 blob sheet drawn in code
+  SpriteServer.kt    ServerSocket HTTP server, auth, routing, POST /pack
+  PackDownloader.kt  pack download shared by the local API and the relay client
+  RelayClient.kt     relay poller: poll, run command, post result, report state
+app/src/main/res/layout/activity_main.xml
+dist/sprite-pet-debug.apk        built debug APK (v1.1.0)
+relay/
+  src/index.js       Cloudflare Worker + Durable Object SpritePetRoom
+  setup-page.html    HTML test page (served from the PAGE_HTML binding)
+  test/relay.test.mjs  node:test unit tests
+  wrangler.toml      binding layout for manual deploys
+site/                download page + APK deployment on Freebuff Sites
+```
+
+---
+
+## 8. Known limits (v1.1)
+
+- This build was compiled and its APK signature was checked, but it has not
+  been run on a physical phone in this environment. Steps 1–11 above are the
+  on-device check.
+- The overlay position uses raw screen pixels including the status bar area
+  (`FLAG_LAYOUT_IN_SCREEN`). Clamping always keeps the sprite and bubble on
+  screen, but exact `y` values can differ slightly between devices.
+- Wi-Fi access to port 8790 depends on the router/phone firewall. `adb forward`
+  always works over USB and is the recommended way to reach the API.
+- A debug-signed APK is fine for personal use. It cannot be updated over a
+  Play Store build, and Play Protect warns on sideload.
+- Relay polling runs only while the overlay service is alive; if One UI stops
+  the service, the phone goes offline on the relay (`online:false` after 45 s)
+  until the overlay is started again. Battery saver / background limits apply as
+  for the overlay itself.
+- The relay Worker code lives in `relay/`; the repo is the source of truth, and
+  keys are never stored in it. Deploying a new Worker version needs a
+  Cloudflare API credential (not needed for normal use).
+- The relay keeps command history without automatic pruning; use it for a
+  personal device, not as a public queue service.

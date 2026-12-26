@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sprite Pet relay</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#172038;color:#fff;margin:0;padding:20px}
+main{max-width:520px;margin:auto}
+h1{font-size:24px;margin:0 0 8px}
+p{color:#d7e3f4;line-height:1.5}
+label{display:block;color:#9fb0c9;font-size:13px;margin:10px 0 3px}
+input,textarea{width:100%;box-sizing:border-box;padding:9px;border-radius:9px;border:1px solid #3a4a6b;background:#0e1526;color:#fff;font-size:15px}
+button{margin:12px 6px 0 0;padding:11px 15px;border:0;border-radius:9px;background:#3FA7FF;color:#172038;font-weight:700;font-size:14px;cursor:pointer}
+button.a{background:#2a3a5c;color:#d7e3f4}
+pre{background:#0e1526;border-radius:9px;padding:10px;font-size:12px;color:#b7f0c2;white-space:pre-wrap;word-break:break-word}
+</style>
+</head>
+<body>
+<main>
+<h1>Sprite Pet relay</h1>
+<p>Send a command to the phone. Use the agent key and the device id (default android-1).</p>
+<label for="k">Agent key</label>
+<input id="k" type="password" autocomplete="off">
+<label for="d">Device id</label>
+<input id="d" value="android-1" autocomplete="off">
+<label for="t">Text to say</label>
+<textarea id="t">Hello from the relay</textarea>
+<label for="s">Seconds (optional)</label>
+<input id="s" type="number" min="0.5" max="60" step="0.5">
+<div>
+<button onclick="say()">Say it</button>
+<button class="a" onclick="cmd('react')">Play react</button>
+<button class="a" onclick="st()">Get state</button>
+<button class="a" onclick="cmds()">Recent commands</button>
+</div>
+<pre id="o">Ready.</pre>
+</main>
+<script>
+var $=function(i){return document.getElementById(i)},k=$('k'),d=$('d'),o=$('o');
+k.value=localStorage.spriteRelayKey||'';d.value=localStorage.spriteRelayDevice||'android-1';
+function call(m,p,b){localStorage.spriteRelayKey=k.value.trim();localStorage.spriteRelayDevice=d.value.trim()||'android-1';
+var x={method:m,headers:{Authorization:'Bearer '+k.value.trim()}};
+if(b){x.headers['Content-Type']='application/json';x.body=JSON.stringify(b)}
+return fetch(p,x).then(function(r){return r.json().then(function(j){o.textContent=m+' '+p+' -> HTTP '+r.status+'\n'+JSON.stringify(j,null,2)})})}
+function dev(){return d.value.trim()||'android-1'}
+function cmd(a,g){call('POST','/agent/command',{deviceId:dev(),action:a,args:g})}
+function say(){var g={text:$('t').value};if($('s').value)g.seconds=Number($('s').value);cmd('say',g)}
+function st(){call('GET','/agent/state?deviceId='+encodeURIComponent(dev()))}
+function cmds(){call('GET','/agent/commands?deviceId='+encodeURIComponent(dev())+'&limit=10')}
+</script>
+</body>
+</html>

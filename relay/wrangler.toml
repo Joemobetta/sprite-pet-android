@@ -1,0 +1,15 @@
+# Sprite Pet relay - local dev / redeploy config (no secrets in this file).
+# Secrets are set with: wrangler secret put AGENT_KEY   and   wrangler secret put DEVICE_KEY
+# For `wrangler dev`, put AGENT_KEY=... and DEVICE_KEY=... in relay/.dev.vars (never commit it).
+
+name = "sprite-pet-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-26"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "SpritePetRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SpritePetRoom"]

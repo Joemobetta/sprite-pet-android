@@ -1,0 +1,195 @@
+package com.mobetta.spritepet
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.BitmapFactory
+import java.io.File
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Stores sprite packs in the app's private files dir:
+ *
+ *   files/packs/<pack-id>/sheet.png
+ *   files/packs/<pack-id>/sprite.json
+ *   files/packs/builtin/...            (generated at first run)
+ *
+ * The active pack id lives in SharedPreferences ("sprite_pet").
+ */
+object PackStore {
+    const val PREFS = "sprite_pet"
+    const val KEY_API = "api_key"
+    const val KEY_API_ENABLED = "api_enabled"
+    const val KEY_ACTIVE_PACK = "active_pack"
+    const val KEY_ACTIVE_SOURCE = "active_source"
+    const val KEY_ACTIVE_NAME = "active_name"
+    const val KEY_SIZE_DP = "size_dp"
+    const val KEY_POS_X = "pos_x"
+    const val KEY_POS_Y = "pos_y"
+    const val KEY_BUBBLE_SECONDS = "bubble_seconds"
+    const val KEY_RELAY_ENABLED = "relay_enabled"
+    const val KEY_RELAY_URL = "relay_url"
+    const val KEY_DEVICE_ID = "device_id"
+    const val KEY_DEVICE_KEY = "device_key"
+
+    const val DEFAULT_RELAY_URL = "https://sprite-pet-relay.joemobetta.com"
+    const val DEFAULT_DEVICE_ID = "android-1"
+
+    const val BUILTIN_ID = "builtin"
+    const val MAX_SHEET_BYTES = 5 * 1024 * 1024
+    const val MAX_JSON_BYTES = 256 * 1024
+    const val MIN_SIZE_DP = 16f
+    const val MAX_SIZE_DP = 320f
+
+    private const val BUILTIN_JSON = """{
+  "name": "builtin-blob",
+  "image": "sheet.png",
+  "frameWidth": 16,
+  "frameHeight": 16,
+  "scale": 4,
+  "animations": {
+    "idle":  {"row": 0, "frames": 4, "fps": 6,  "loop": true},
+    "walk":  {"row": 1, "frames": 6, "fps": 10, "loop": true},
+    "react": {"row": 2, "frames": 4, "fps": 10, "loop": false}
+  }
+}
+"""
+
+    fun prefs(ctx: Context): SharedPreferences =
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun packsDir(ctx: Context): File = File(ctx.applicationContext.filesDir, "packs")
+
+    // ---- relay settings ----------------------------------------------------
+
+    fun relayEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_RELAY_ENABLED, false)
+
+    fun relayUrl(ctx: Context): String =
+        prefs(ctx).getString(KEY_RELAY_URL, null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_RELAY_URL
+
+    fun deviceId(ctx: Context): String =
+        prefs(ctx).getString(KEY_DEVICE_ID, null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_DEVICE_ID
+
+    fun deviceKey(ctx: Context): String = prefs(ctx).getString(KEY_DEVICE_KEY, "")?.trim() ?: ""
+
+    fun packDir(ctx: Context, id: String): File = File(packsDir(ctx), id)
+
+    /** Random API key, made once and kept. */
+    fun apiKey(ctx: Context): String {
+        val p = prefs(ctx)
+        p.getString(KEY_API, null)?.let { if (it.isNotBlank()) return it }
+        val bytes = ByteArray(20)
+        java.security.SecureRandom().nextBytes(bytes)
+        val key = bytes.joinToString("") { String.format(Locale.US, "%02x", it) }
+        p.edit().putString(KEY_API, key).apply()
+        return key
+    }
+
+    /** Generate the built-in placeholder pack on first run. */
+    @Synchronized
+    fun ensureBuiltin(ctx: Context) {
+        val dir = packDir(ctx, BUILTIN_ID)
+        val png = File(dir, "sheet.png")
+        val json = File(dir, "sprite.json")
+        if (!png.isFile || png.length() == 0L || !json.isFile || json.length() == 0L) {
+            dir.mkdirs()
+            val bmp = BuiltinArt.renderSheet()
+            png.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            json.writeText(BUILTIN_JSON)
+        }
+        val p = prefs(ctx)
+        if (p.getString(KEY_ACTIVE_PACK, null) == null) {
+            p.edit()
+                .putString(KEY_ACTIVE_PACK, BUILTIN_ID)
+                .putString(KEY_ACTIVE_SOURCE, "builtin")
+                .putString(KEY_ACTIVE_NAME, BuiltinArt.PACK_NAME)
+                .apply()
+        }
+        if (!p.contains(KEY_SIZE_DP)) {
+            p.edit().putFloat(KEY_SIZE_DP, BuiltinArt.FRAME * BuiltinArt.PACK_SCALE).apply()
+        }
+    }
+
+    fun activeId(ctx: Context): String {
+        val id = prefs(ctx).getString(KEY_ACTIVE_PACK, null) ?: BUILTIN_ID
+        val ok = File(packDir(ctx, id), "sprite.json").isFile && File(packDir(ctx, id), "sheet.png").isFile
+        return if (ok) id else BUILTIN_ID
+    }
+
+    fun activeSource(ctx: Context): String {
+        if (activeId(ctx) == BUILTIN_ID) return "builtin"
+        return prefs(ctx).getString(KEY_ACTIVE_SOURCE, null) ?: "unknown"
+    }
+
+    fun activeName(ctx: Context): String {
+        if (activeId(ctx) == BUILTIN_ID) return prefs(ctx).getString(KEY_ACTIVE_NAME, null) ?: BuiltinArt.PACK_NAME
+        return prefs(ctx).getString(KEY_ACTIVE_NAME, null) ?: activeId(ctx)
+    }
+
+    fun activeSizeDp(ctx: Context): Float =
+        prefs(ctx).getFloat(KEY_SIZE_DP, BuiltinArt.FRAME * BuiltinArt.PACK_SCALE)
+            .coerceIn(MIN_SIZE_DP, MAX_SIZE_DP)
+
+    fun load(ctx: Context, id: String): SpritePack {
+        val dir = packDir(ctx, id)
+        val jsonText = File(dir, "sprite.json").readText()
+        val sheet = BitmapFactory.decodeFile(File(dir, "sheet.png").absolutePath)
+            ?: throw PackException("sheet.png could not be decoded")
+        return SpritePack.parse(id, jsonText, sheet)
+    }
+
+    fun loadActive(ctx: Context): SpritePack {
+        ensureBuiltin(ctx)
+        val id = activeId(ctx)
+        return try {
+            load(ctx, id)
+        } catch (e: Exception) {
+            if (id != BUILTIN_ID) load(ctx, BUILTIN_ID) else throw e
+        }
+    }
+
+    /**
+     * Validate a pack (JSON + sheet bytes), save it in the files dir and make it
+     * the active pack. Old packs are deleted, the built-in one is kept.
+     *
+     * @throws PackException when the pack is invalid or too large
+     */
+    @Synchronized
+    fun install(ctx: Context, jsonText: String, sheetBytes: ByteArray, source: String): SpritePack {
+        if (sheetBytes.isEmpty()) throw PackException("sheet.png is empty")
+        if (sheetBytes.size > MAX_SHEET_BYTES) throw PackException("sheet.png is larger than 5 MB")
+        if (jsonText.toByteArray(Charsets.UTF_8).size > MAX_JSON_BYTES) throw PackException("sprite.json is larger than 256 KB")
+        val bmp = BitmapFactory.decodeByteArray(sheetBytes, 0, sheetBytes.size)
+            ?: throw PackException("sheet.png is not a valid image")
+        val parsed = SpritePack.parse("candidate", jsonText, bmp)
+
+        val id = sanitize(parsed.name) + "-" + java.lang.Long.toString(System.currentTimeMillis(), 36)
+        val dir = packDir(ctx, id)
+        if (!dir.mkdirs()) throw PackException("could not create the pack folder")
+        File(dir, "sheet.png").writeBytes(sheetBytes)
+        File(dir, "sprite.json").writeText(jsonText)
+
+        val sizeDp = parsed.defaultSizeDp.coerceIn(MIN_SIZE_DP, MAX_SIZE_DP)
+        prefs(ctx).edit()
+            .putString(KEY_ACTIVE_PACK, id)
+            .putString(KEY_ACTIVE_SOURCE, source)
+            .putString(KEY_ACTIVE_NAME, parsed.name)
+            .putFloat(KEY_SIZE_DP, sizeDp)
+            .apply()
+
+        packsDir(ctx).listFiles()?.forEach {
+            if (it.isDirectory && it.name != BUILTIN_ID && it.name != id) it.deleteRecursively()
+        }
+        return load(ctx, id)
+    }
+
+    private fun sanitize(name: String): String {
+        val s = name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-')
+        return s.ifEmpty { "pack" }.take(24)
+    }
+
+    internal fun sizeToProgress(dp: Float): Int =
+        ((dp.coerceIn(MIN_SIZE_DP, MAX_SIZE_DP) - MIN_SIZE_DP).roundToInt())
+
+    internal fun progressToSize(progress: Int): Float = (MIN_SIZE_DP + progress).coerceIn(MIN_SIZE_DP, MAX_SIZE_DP)
+}
