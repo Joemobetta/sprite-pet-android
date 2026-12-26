@@ -9,3 +9,6 @@ captures/
 .externalNativeBuild/
 .cxx/
 *.apk.idsig
+
+# Agent key for the relay: keep out of the public repo
+relay/AGENT_ACCESS.md

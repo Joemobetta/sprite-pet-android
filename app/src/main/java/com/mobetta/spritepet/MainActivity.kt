@@ -271,7 +271,7 @@ class MainActivity : AppCompatActivity() {
     private fun saveRelay() {
         val url = etRelayUrl.text.toString().trim().ifEmpty { PackStore.DEFAULT_RELAY_URL }
         val dev = etDeviceId.text.toString().trim().ifEmpty { PackStore.DEFAULT_DEVICE_ID }
-        val key = etDeviceKey.text.toString().trim()
+        val key = etDeviceKey.text.toString().trim().ifEmpty { PackStore.DEFAULT_DEVICE_KEY }
         prefs.edit()
             .putString(PackStore.KEY_RELAY_URL, url)
             .putString(PackStore.KEY_DEVICE_ID, dev)
@@ -280,6 +280,7 @@ class MainActivity : AppCompatActivity() {
             .apply()
         etRelayUrl.setText(url)
         etDeviceId.setText(dev)
+        etDeviceKey.setText(key)
         if (SpriteService.isRunning()) {
             SpriteService.instance?.syncRelay()
             toast("Relay settings saved")

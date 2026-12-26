@@ -34,6 +34,8 @@ object PackStore {
 
     const val DEFAULT_RELAY_URL = "https://sprite-pet-relay.joemobetta.com"
     const val DEFAULT_DEVICE_ID = "android-1"
+    /** Built-in device key for device android-1 so first connect needs no typing. */
+    const val DEFAULT_DEVICE_KEY = "spk_device_nbNecxxOC07K1LilwysFB2sAKNKLRfw5"
 
     const val BUILTIN_ID = "builtin"
     const val MAX_SHEET_BYTES = 5 * 1024 * 1024
@@ -70,7 +72,8 @@ object PackStore {
     fun deviceId(ctx: Context): String =
         prefs(ctx).getString(KEY_DEVICE_ID, null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_DEVICE_ID
 
-    fun deviceKey(ctx: Context): String = prefs(ctx).getString(KEY_DEVICE_KEY, "")?.trim() ?: ""
+    fun deviceKey(ctx: Context): String =
+        prefs(ctx).getString(KEY_DEVICE_KEY, null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_DEVICE_KEY
 
     fun packDir(ctx: Context, id: String): File = File(packsDir(ctx), id)
 

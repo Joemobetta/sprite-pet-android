@@ -1,6 +1,6 @@
 # Sprite Pet (Android)
 
-By Mobetta (Joegetta Mobetta LLC). Version 1.1.0.
+By Mobetta (Joegetta Mobetta LLC). Version 1.1.1.
 
 Sprite Pet puts an animated pixel-art sprite on top of all other apps. The sprite
 wanders a little, can be dragged with a finger, and reacts when you tap it. It
@@ -15,7 +15,7 @@ sprite from anywhere. The relay is **off by default**.
 
 - Package: `com.mobetta.spritepet`
 - Min Android: 8.0 (API 26). Target: Android 15 (API 35).
-- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.1.0, 3,287,956 bytes)
+- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.1.1, 3,288,068 bytes)
 - Phone download link: <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk>
 - Relay Worker: <https://sprite-pet-relay.joemobetta.com> (Cloudflare Worker + SQLite Durable Object)
   (simple download page: <https://sprite-pet-9ydjfp.freebuff.site/>)
@@ -106,7 +106,7 @@ Appear on top**.
 | Pick pack (sprite.json + sheet.png) | System file picker; select both files together, or one after the other |
 | Sprite size slider | 16–320 dp, applies live |
 | **Relay (cloud agents)** switch | Turns the relay poller on/off (off by default); runs with the overlay service |
-| Relay URL / Device id / Device key | Saved relay settings; tap **Save relay settings** to apply and restart the poller |
+| Relay URL / Device id / Device key | Pre-filled with the relay URL, `android-1` and the built-in device key; tap **Save relay settings** to apply or to change them later |
 | Relay status line | `Relay: off`, `Relay: connecting…`, `Relay: connected, last poll HH:MM:SS`, or `Relay: error (…) HH:MM:SS` |
 | Test buttons | Say "hi", Play react, Move left, Move right |
 
@@ -246,7 +246,7 @@ curl -s $API/ping
 ```
 
 ```json
-{"ok":true,"app":"sprite-pet","version":"1.1.0"}
+{"ok":true,"app":"sprite-pet","version":"1.1.1"}
 ```
 
 #### GET /state
@@ -260,7 +260,7 @@ curl -s -H "$AUTH" $API/state
 
 ```json
 {
-  "ok": true, "app": "sprite-pet", "version": "1.1.0",
+  "ok": true, "app": "sprite-pet", "version": "1.1.1",
   "pack": "builtin-blob", "packSource": "builtin",
   "animation": "idle",
   "x": 745, "y": 1490,
@@ -433,7 +433,7 @@ Example 401:
 
 ---
 
-## 5. Cloud relay (v1.1.0) — drive the phone from anywhere
+## 5. Cloud relay (v1.1.1) — drive the phone from anywhere
 
 A cloud agent (for example Bogey) cannot reach `localhost:8790` on the phone.
 The relay is a small Cloudflare Worker (`sprite-pet-relay`) with one SQLite
@@ -454,36 +454,47 @@ the browser test page)
   instead. (To use the workers.dev URL: Cloudflare dashboard > Workers & Pages >
   `sprite-pet-relay` > Settings > Domains & Routes > enable `workers.dev`.)
 
-### The two keys (never in this repo)
+### The two keys
 
 The Worker has two secrets, set as Worker version bindings:
 
-| Secret | Who uses it | Header |
+| Secret | Who uses it | Where it lives |
 | --- | --- | --- |
-| `AGENT_KEY` (`spk_agent_…`) | agents such as Bogey, and the browser test page | `Authorization: Bearer <agent key>` on `/agent/*` |
-| `DEVICE_KEY` (`spk_device_…`) | the phone app only | `Authorization: Bearer <device key>` on `/phone/*` |
+| `AGENT_KEY` | agents such as Bogey, and the browser test page (`Authorization: Bearer <agent key>` on `/agent/*`) | **`relay/AGENT_ACCESS.md`** in this repo folder (see below) |
+| `DEVICE_KEY` | the phone app only (`Authorization: Bearer <device key>` on `/phone/*`) | built into the app as the default for device `android-1` (v1.1.1) |
 
-Joseph gets both values from Buffy's handoff message for this piece (they are
-kept outside the repo). Copy the agent key into Bogey's secrets/config, and
-paste the device key once into the app's **Device key** field. Swapping the
-keys does not work: `/agent/*` only accepts the agent key and `/phone/*` only
-the device key (both return 401 otherwise). To rotate a key, create a new
-Worker version with a new `secret_text` binding of the same name.
+**Zero typing on the phone.** The device key for `android-1` is the built-in
+default in `PackStore.DEFAULT_DEVICE_KEY`, so the app opens with the Relay URL,
+the device id `android-1` and the Device key field already filled. You can edit
+the fields and tap **Save relay settings** at any time to use another device id,
+URL or key. (Installing v1.1.1 over v1.0.0 keeps old settings; an empty Device
+key field falls back to the built-in key on Save.)
 
-### Setup on the phone (first connection)
+**The agent key is one file.** `relay/AGENT_ACCESS.md` holds the agent key and
+the exact curl example. It is the one thing to hand to an agent. Because this
+GitHub repo is public, `relay/AGENT_ACCESS.md` is listed in `.gitignore`
+(root and `relay/`) and is **never committed**: a public repo would expose the
+key to everyone. It stays only in the local project folder (and in the source
+archive on the site only up to v1.1.0; newer archives skip it). Keep it out of
+chats, commits and public places. To rotate a key, create a new Worker version
+with a new `secret_text` binding of the same name, then update
+`relay/AGENT_ACCESS.md` (and rebuild the app if you rotate the device key).
 
-1. Install the new APK (v1.1.0) from
+Swapping the keys does not work: `/agent/*` only accepts the agent key and
+`/phone/*` only the device key (both return 401 otherwise).
+
+### Setup on the phone (first connection, no typing)
+
+1. Install the new APK (v1.1.1) from
    <https://sprite-pet-9ydjfp.freebuff.site/>. Settings from v1.0.0 are kept.
 2. Open **Sprite Pet** and tap **Open "Appear on top" settings**; turn on
    **Sprite Pet**, then go back.
 3. Tap **Start overlay** (the sprite appears and the overlay service runs).
-4. In the **Relay (cloud agents)** section, paste the **Device key**
-   (`spk_device_…`). The **Relay URL** is already
-   `https://sprite-pet-relay.joemobetta.com` and **Device id** is `android-1`;
-   change them only if you need to.
-5. Turn on **Connect to the relay** and tap **Save relay settings**. The status
-   line turns `Relay: connected, last poll HH:MM:SS`. If it shows
-   `Relay: error (…)`, check the device key and the phone's internet connection.
+4. In the **Relay (cloud agents)** section, turn on **Connect to the relay**
+   and tap **Save relay settings**. Relay URL, device id and device key are
+already filled; nothing to type.
+5. The status line turns `Relay: connected, last poll HH:MM:SS`. If it shows
+   `Relay: error (…)`, check the phone's internet connection.
 
 The relay poller runs inside the overlay service: it starts with the overlay
 (when the switch is on), polls every 2 s (uses `pollAfterMs` from the Worker,
@@ -517,8 +528,8 @@ Validation matches the local API: `say` text 1–200 chars, `seconds` > 0, `anim
 
 ```bash
 RELAY=https://sprite-pet-relay.joemobetta.com
-export AGENT_KEY='spk_agent_…'      # from the handoff message
-DEVICE_KEY='spk_device_…'           # from the handoff message
+export AGENT_KEY='...'              # agent key: see relay/AGENT_ACCESS.md
+DEVICE_KEY='...'                    # device key: built into the app (PackStore.DEFAULT_DEVICE_KEY)
 A="Authorization: Bearer $AGENT_KEY"
 ```
 
@@ -579,6 +590,10 @@ has the binding layout for a manual `wrangler deploy` (bindings: `RELAY`,
 The live Worker is the minified ESM build of `relay/src/index.js` deployed as a
 Cloudflare Worker version with those bindings and secret values (kept out of
 this repo). `PAGE_HTML` holds `relay/setup-page.html`.
+
+`relay/AGENT_ACCESS.md` (agent key + exact curl example) is gitignored on
+purpose: this repo is public, and a committed key would be visible to everyone.
+Hand that one file to the agent; never add it to a commit.
 
 ---
 
@@ -661,8 +676,9 @@ app/src/main/java/com/mobetta/spritepet/
   PackDownloader.kt  pack download shared by the local API and the relay client
   RelayClient.kt     relay poller: poll, run command, post result, report state
 app/src/main/res/layout/activity_main.xml
-dist/sprite-pet-debug.apk        built debug APK (v1.1.0)
-relay/
+dist/sprite-pet-debug.apk        built debug APK (v1.1.1)
+  relay/
+  AGENT_ACCESS.md    agent key + curl example (gitignored, never committed)
   src/index.js       Cloudflare Worker + Durable Object SpritePetRoom
   setup-page.html    HTML test page (served from the PAGE_HTML binding)
   test/relay.test.mjs  node:test unit tests
@@ -672,7 +688,7 @@ site/                download page + APK deployment on Freebuff Sites
 
 ---
 
-## 8. Known limits (v1.1)
+## 8. Known limits (v1.1.1)
 
 - This build was compiled and its APK signature was checked, but it has not
   been run on a physical phone in this environment. Steps 1–11 above are the
@@ -688,8 +704,14 @@ site/                download page + APK deployment on Freebuff Sites
   the service, the phone goes offline on the relay (`online:false` after 45 s)
   until the overlay is started again. Battery saver / background limits apply as
   for the overlay itself.
-- The relay Worker code lives in `relay/`; the repo is the source of truth, and
-  keys are never stored in it. Deploying a new Worker version needs a
-  Cloudflare API credential (not needed for normal use).
+- The relay Worker code lives in `relay/`; the repo is the source of truth.
+  The agent key is only in the gitignored `relay/AGENT_ACCESS.md`. The built-in
+device key default is compiled into the public APK/source for device
+  `android-1`; it only lets a client poll and report for that device, so rotate
+  it with a new Worker secret and a new app build if that is not acceptable.
+  Deploying a new Worker version needs a Cloudflare API credential (not needed
+  for normal use).
 - The relay keeps command history without automatic pruning; use it for a
   personal device, not as a public queue service.
+- The v1.1.0 source archive on the site predates this rule: it has no keys
+  (`AGENT_ACCESS.md` was written after it), and v1.1.1 archives skip the file.

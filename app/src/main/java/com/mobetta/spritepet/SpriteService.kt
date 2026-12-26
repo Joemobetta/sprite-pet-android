@@ -43,7 +43,7 @@ class SpriteService : Service(), PetView.Listener {
 
     companion object {
         const val PORT = 8790
-        const val VERSION = "1.1.0"
+        const val VERSION = "1.1.1"
         const val ACTION_START = "com.mobetta.spritepet.action.START"
         const val ACTION_STOP = "com.mobetta.spritepet.action.STOP"
         private const val TAG = "SpritePetService"
