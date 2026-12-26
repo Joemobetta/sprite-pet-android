@@ -487,7 +487,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
             android:gravity="center"
-                            android:text="Mobetta • Sprite Pet 1.4.0"
+                            android:text="Mobetta • Sprite Pet 1.4.1"
             android:textColor="#8A929E"
             android:textSize="11sp" />
     </LinearLayout>

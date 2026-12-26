@@ -43,7 +43,7 @@ class SpriteService : Service(), PetView.Listener {
 
     companion object {
         const val PORT = 8790
-        const val VERSION = "1.4.0"
+        const val VERSION = "1.4.1"
         const val ACTION_START = "com.mobetta.spritepet.action.START"
         const val ACTION_STOP = "com.mobetta.spritepet.action.STOP"
         private const val TAG = "SpritePetService"
@@ -458,8 +458,35 @@ class SpriteService : Service(), PetView.Listener {
         savePos()
     }
 
+    private val tapReplies = arrayOf(
+        "Hey Joe! I'm right here.",
+        "Yes? Tap twice to type to me.",
+        "Hi! That tickles.",
+        "I'm awake! Double-tap to chat.",
+        "Hehe! Again?",
+        "Right here, Joe!",
+        "Hello hello!",
+        "Boo! You found me."
+    )
+    private var lastTapReply = -1
+
     override fun onPetTap() {
+        if (destroyed || !stateReady) return
         playReact()
+        // Local reply bubble: works with or without the relay.
+        var i = random.nextInt(tapReplies.size)
+        if (i == lastTapReply) i = (i + 1) % tapReplies.size
+        lastTapReply = i
+        val line = tapReplies[i]
+        bubbleText = line
+        bubbleUntil = SystemClock.uptimeMillis() + 4500L
+        view?.setBubble(line)
+        refreshBubbleLayout()
+    }
+
+    override fun onPetDoubleTap() {
+        if (destroyed || !stateReady) return
+        openChatPanel()
     }
 
     override fun onSenseTap(kind: String) {

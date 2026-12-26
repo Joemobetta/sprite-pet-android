@@ -18,9 +18,9 @@
 <body>
 <main>
   <h1>Sprite Pet</h1>
-  <p>Floating pixel-art sprite for Android. Version 1.4.0 (chat bubble and reply panel, senses fixed for Android 14+: eye, ear, camera; cloud relay with one key per agent), debug signed, Android 8.0 or newer.</p>
+  <p>Floating pixel-art sprite for Android. Version 1.4.1 (single tap gives a reply bubble, double tap opens the chat text field; chat bubble and reply panel, senses fixed for Android 14+: eye, ear, camera; cloud relay with one key per agent), debug signed, Android 8.0 or newer.</p>
   <a class="btn" href="/dist/sprite-pet-debug.apk" download="sprite-pet-debug.apk">Download sprite-pet-debug.apk (3.34 MB)</a>
-  <small>Direct link: <code>/dist/sprite-pet-debug.apk</code> &middot; 3,339,184 bytes &middot; sha256 0f2bfa95&hellip;</small>
+  <small>Direct link: <code>/dist/sprite-pet-debug.apk</code> &middot; 3,339,968 bytes &middot; sha256 ab84d05f&hellip;</small>
   <ol>
     <li>Tap the button and wait for the download to finish.</li>
     <li>Open the downloaded file (Downloads or My Files).</li>
@@ -29,7 +29,8 @@
     <li>Go back and tap Start overlay.</li>
     <li>In the Relay section, turn on "Connect to the relay" and tap Save relay settings. Nothing to type: the URL, device id and device key are already filled. Status should say "Relay: connected".</li>
     <li>Senses (fixed in 1.4.0): tap the eye, ear or cam pill above the pet (or the Eye / Ear / Camera switches in the app), allow the permission pop-up (<code>Allow</code> / <code>Start now</code>), and the pill fills. If a permission is refused, a plain message stays under the Senses heading and shows over the pet, e.g. "Eye needs screen permission", "Ear needs mic permission", "Camera needs camera permission". All senses are off by default; a red dot shows on the pet while any sense is on.</li>
-    <li>Chat (new in 1.4.0): when an agent sends a chat message, a rounded bubble appears near the pet and stays 12 seconds. Tap the bubble to open the chat panel: last 50 messages, agent on the left, you on the right, a text field and Send at the bottom, X at the top right. Replies reach the agent only while the relay is on; when it is off the panel shows "relay off" and messages stay on the phone.</li>
+    <li>Pet taps (new in 1.4.1): single-tap the pet to see the react animation and a short reply bubble, even with the relay off. Double-tap the pet to open the chat text field. Drag still moves the pet.</li>
+    <li>Chat (1.4.0): when an agent sends a chat message, a rounded bubble appears near the pet and stays 12 seconds. Tap the bubble (or double-tap the pet) to open the chat panel: last 50 messages, agent on the left, you on the right, a text field and Send at the bottom, X at the top right. Replies reach the agent only while the relay is on; when it is off the panel shows "relay off" and messages stay on the phone.</li>
     <li>Agents: the "Agents" section lists every cloud agent by name with its last seen time and an on/off switch. Tap Refresh agents to reload; tap the switch to turn one agent off at once without touching the others. No keys are shown and nothing needs typing.</li>
   </ol>
   <p><small>Relay endpoint: <code>https://sprite-pet-relay.joemobetta.com</code>. Agent keys are made with the owner key (admin curl) and live in <code>relay/AGENT_ACCESS.md</code>, which is not in the public repo. No keys are in this APK other than the built-in device key for device android-1.</small></p>

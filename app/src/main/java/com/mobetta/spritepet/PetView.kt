@@ -36,6 +36,8 @@ class PetView(context: Context) : View(context) {
         fun onPetDragBy(dx: Float, dy: Float)
         fun onPetDragEnd()
         fun onPetTap()
+        /** Quick second tap on the pet: open the chat text field. */
+        fun onPetDoubleTap()
         /** A one-shot animation (react, or any loop=false animation) reached its last frame. */
         fun onPetOneShotEnd()
         /** One of the small sense buttons ("eye", "ear", "camera") was tapped. */
@@ -132,6 +134,18 @@ class PetView(context: Context) : View(context) {
     private var lastRawY = 0f
     private var downTime = 0L
     private var dragging = false
+    private val pendingTap = Runnable {
+        pendingTapSet = false
+        listener?.onPetTap()
+    }
+    private var pendingTapSet = false
+
+    private fun cancelPendingTap() {
+        if (pendingTapSet) {
+            removeCallbacks(pendingTap)
+            pendingTapSet = false
+        }
+    }
 
     /** Width of the sprite in screen pixels. */
     val spriteWidthPx: Float get() = sizeDp * density
@@ -294,6 +308,7 @@ class PetView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        cancelPendingTap()
         stopClock()
         super.onDetachedFromWindow()
     }
@@ -446,7 +461,9 @@ class PetView(context: Context) : View(context) {
         return if (all.size > maxLines) all.subList(all.size - maxLines, all.size) else all
     }
 
-    // ---- touch: drag to move, tap to react, tap bubble for chat -----------
+    // ---- touch: drag to move, single tap to react, double tap for chat -----
+    // A single tap waits one double-tap timeout, so a double tap does not
+    // also count as a tap. Drag cancels the pending tap.
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
@@ -474,6 +491,7 @@ class PetView(context: Context) : View(context) {
                 if (!dragging) {
                     if (abs(event.rawX - downRawX) > touchSlop || abs(event.rawY - downRawY) > touchSlop) {
                         dragging = true
+                        cancelPendingTap()
                     }
                 }
                 if (dragging) {
@@ -502,7 +520,13 @@ class PetView(context: Context) : View(context) {
                     dragging = false
                     listener?.onPetDragEnd()
                 } else if (event.eventTime - downTime < 400) {
-                    listener?.onPetTap()
+                    if (pendingTapSet) {
+                        cancelPendingTap()
+                        listener?.onPetDoubleTap()
+                    } else {
+                        pendingTapSet = true
+                        postDelayed(pendingTap, ViewConfiguration.getDoubleTapTimeout().toLong())
+                    }
                 }
                 return true
             }
@@ -516,6 +540,7 @@ class PetView(context: Context) : View(context) {
                     pressedBubble = false
                     return true
                 }
+                cancelPendingTap()
                 if (dragging) {
                     dragging = false
                     listener?.onPetDragEnd()

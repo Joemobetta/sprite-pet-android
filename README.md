@@ -1,9 +1,10 @@
 # Sprite Pet (Android)
 
-By Mobetta (Joegetta Mobetta LLC). Version 1.4.0.
+By Mobetta (Joegetta Mobetta LLC). Version 1.4.1.
 
 Sprite Pet puts an animated pixel-art sprite on top of all other apps. The sprite
-wanders a little, can be dragged with a finger, and reacts when you tap it. It
+wanders a little, can be dragged with a finger, reacts with a short reply bubble
+when you single-tap it, and opens the chat text field when you double-tap it. It
 can talk with a small speech bubble. A local HTTP API lets an AI agent on your
 laptop change the animation, move the sprite, make it talk, hide it, or load a
 new sprite pack.
@@ -15,7 +16,7 @@ sprite from anywhere. The relay is **off by default**.
 
 - Package: `com.mobetta.spritepet`
 - Min Android: 8.0 (API 26). Target: Android 15 (API 35).
-- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.4.0, 3,339,184 bytes, sha256 `0f2bfa95c62b3bf9230acc3564b14de7bbcf3512ef7886cfefbf0fe0f4463923`)
+- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.4.1, 3,339,968 bytes, sha256 `ab84d05f80e0ed80f4c1ffe963787d9ca8fde1df22218df07a7cfaee5ad328c5`)
 - Phone download link: <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk>
 - Relay Worker: <https://sprite-pet-relay.joemobetta.com> (Cloudflare Worker + SQLite Durable Object)
   (simple download page: <https://sprite-pet-9ydjfp.freebuff.site/>)
@@ -982,7 +983,8 @@ curl -s -i $API/state
     the laptop (`action:"chat"`, section 5). It appears in a rounded bubble
     near the pet and stays for 12 s by default; each new message resets the
     timer and the newest message is at the bottom.
-13. Tap the bubble over the pet: the chat panel opens over the overlay. It shows the last 50 messages, agent on the
+13. Tap the bubble over the pet, or double-tap the pet, to open the chat panel
+    over the overlay. It shows the last 50 messages, agent on the
     left and you on the right, 16 sp dark text on light bubbles, a text field
     and **Send** at the bottom, an X at the top right, and `relay on` or
     `relay off` under the title. Tap X (or Back) to close it.
@@ -1003,6 +1005,12 @@ curl -s -i $API/state
     `listen` should return an `.m4a` clip and `camera` a JPEG. If a permission
     is denied, the plain message stays under the Senses heading and also shows
     as a bubble over the pet.
+18. Pet taps (v1.4.1): with the overlay running, single-tap the pet. It plays
+    the `react` animation and shows a short reply bubble for about 4.5 s. This
+    works with the relay off. Double-tap the pet: the chat panel opens with the
+    text field focused. Type a message and tap **Send**; it goes through the
+    same path as the panel (chat history, relay when on). A drag still moves
+    the pet and does not count as a tap.
 
 ---
 
@@ -1042,7 +1050,7 @@ app/src/main/java/com/mobetta/spritepet/
   PackDownloader.kt  pack download shared by the local API and the relay client
   RelayClient.kt     relay poller: poll, run command, post result, report state
 app/src/main/res/layout/activity_main.xml
-dist/sprite-pet-debug.apk        built debug APK (v1.4.0)
+dist/sprite-pet-debug.apk        built debug APK (v1.4.1)
   relay/
   AGENT_ACCESS.md    agent key + curl example (gitignored, never committed)
   src/index.js       Cloudflare Worker + Durable Object SpritePetRoom
@@ -1054,7 +1062,7 @@ site/                download page + APK deployment on Freebuff Sites
 
 ---
 
-## 10. Known limits (v1.4.0)
+## 10. Known limits (v1.4.1)
 
 - This build was compiled and its APK signature was checked, but it has not
   been run on a physical phone in this environment. Steps 1–11 above are the
@@ -1108,6 +1116,9 @@ device key default is compiled into the public APK/source for device
   shows the newest up to 3 messages and the panel shows the last 50. While the
   relay is off the panel shows `relay off`, replies are kept on the phone only
   and are not sent to the relay later.
+- Pet taps (v1.4.1): single tap (react + short reply bubble) and double tap
+  (open chat panel with text field) were compiled into the APK but have not
+  been run on a real phone here. Step 18 above is the on-device check.
 - Screen capture, audio capture and camera run while the overlay service is
   alive and the toggle is on; Android may stop a sense (and flip its toggle off)
   if the permission is revoked or the projection is stopped from the status bar.
