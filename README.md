@@ -1,6 +1,6 @@
 # Sprite Pet (Android)
 
-By Mobetta (Joegetta Mobetta LLC). Version 1.1.1.
+By Mobetta (Joegetta Mobetta LLC). Version 1.2.0.
 
 Sprite Pet puts an animated pixel-art sprite on top of all other apps. The sprite
 wanders a little, can be dragged with a finger, and reacts when you tap it. It
@@ -15,7 +15,7 @@ sprite from anywhere. The relay is **off by default**.
 
 - Package: `com.mobetta.spritepet`
 - Min Android: 8.0 (API 26). Target: Android 15 (API 35).
-- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.1.1, 3,288,068 bytes)
+- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.2.0, 3,317,264 bytes)
 - Phone download link: <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk>
 - Relay Worker: <https://sprite-pet-relay.joemobetta.com> (Cloudflare Worker + SQLite Durable Object)
   (simple download page: <https://sprite-pet-9ydjfp.freebuff.site/>)
@@ -108,6 +108,9 @@ Appear on top**.
 | **Relay (cloud agents)** switch | Turns the relay poller on/off (off by default); runs with the overlay service |
 | Relay URL / Device id / Device key | Pre-filled with the relay URL, `android-1` and the built-in device key; tap **Save relay settings** to apply or to change them later |
 | Relay status line | `Relay: off`, `Relay: connecting…`, `Relay: connected, last poll HH:MM:SS`, or `Relay: error (…) HH:MM:SS` |
+| **Senses** switches: Eye, Ear, Camera | Three toggles, all **off by default** (see section 6). Each one asks for its own permission or consent |
+| Sense settings (spinners) | Ear source (device sound / phone mic), clip length 2–15 s (default 5 s), eye frame rate (default 1 s = 1 frame/s), image quality (Low/Medium/High, default Medium) |
+| Sense status line | `Senses: off` or `Senses: eye, ear` etc. |
 | Test buttons | Say "hi", Play react, Move left, Move right |
 
 ---
@@ -246,7 +249,7 @@ curl -s $API/ping
 ```
 
 ```json
-{"ok":true,"app":"sprite-pet","version":"1.1.1"}
+{"ok":true,"app":"sprite-pet","version":"1.2.0"}
 ```
 
 #### GET /state
@@ -260,7 +263,7 @@ curl -s -H "$AUTH" $API/state
 
 ```json
 {
-  "ok": true, "app": "sprite-pet", "version": "1.1.1",
+  "ok": true, "app": "sprite-pet", "version": "1.2.0",
   "pack": "builtin-blob", "packSource": "builtin",
   "animation": "idle",
   "x": 745, "y": 1490,
@@ -518,9 +521,12 @@ All error replies are JSON: `{"ok":false,"error":"…"}` with a clear HTTP code
 | `GET /phone/poll?deviceId=…` | device | — | up to 20 commands, marks them `taken`; includes `pending`, `pollAfterMs` |
 | `POST /phone/result` | device | `{deviceId, id, ok, result}` or `{deviceId, id, ok:false, error}` | `status` `done`/`error`; repeats are accepted as `duplicate` |
 | `POST /phone/state` | device | `{deviceId, state}` | stores the last state and marks the device seen |
+| `POST /phone/media` | device | `{deviceId, type, ts?, data}` (`type` = `screen`/`audio`/`camera`, `data` = base64) | keeps only the newest item of each type for that device; `413` with a clear error when over the cap (screen 400,000 B, camera 600,000 B, audio 200,000 B) |
+| `GET /agent/latest?deviceId=…&type=screen|audio|camera` | agent | — | newest item: `{ok, type, ts, mime, size, data}`; `404` when that type has no media yet |
 
 Actions are the same as the local API: `ping`, `state`, `anim {name}`, `say {text, seconds?}`,
-`move {x?, y?, dx?, dy?}`, `size {dp}`, `show`, `hide`, `pack {baseUrl}` (or `{jsonUrl, sheetUrl}`).
+`move {x?, y?, dx?, dy?}`, `size {dp}`, `show`, `hide`, `pack {baseUrl}` (or `{jsonUrl, sheetUrl}`),
+plus the sense actions `look`, `listen {seconds}` and `camera` (section 6).
 Validation matches the local API: `say` text 1–200 chars, `seconds` > 0, `anim` name ≤ 64,
 `move` either x/y or dx/dy, `size` dp > 0, `pack` an http(s) URL.
 
@@ -580,7 +586,7 @@ the page itself contains no keys. Server-side state is never returned by `/`.
 
 ```bash
 cd relay
-node --test test/*.test.mjs    # 12 tests: auth, validation, queue, poll/result, state, errors
+node --test test/*.test.mjs    # 14 tests: auth, validation, queue, poll/result, state, media, errors
 ```
 
 The tests use an in-memory stand-in for Durable Object storage and call the
@@ -597,7 +603,146 @@ Hand that one file to the agent; never add it to a commit.
 
 ---
 
-## 6. Test on the phone
+## 6. Senses (v1.2.0) — eyes, ears, camera
+
+The pet can give an agent senses. All three are **off by default** and each one
+has its own toggle in the app and a small button on the overlay (row of three
+pills above the sprite: `eye`, `ear`, `cam`). **Nothing is captured while a
+toggle is off.** When any sense is on, a red dot shows on the pet, the active
+pill is filled, the Senses line in the app shows what is on, and the
+notification says `senses on: …`. Turning the overlay off turns every sense off;
+senses always start off when the overlay starts.
+
+### The three toggles and the permissions each needs
+
+| Toggle | What it does | Permission / consent it asks for |
+| --- | --- | --- |
+| **Eye** | Screen capture with `MediaProjection`. Sends small JPEG frames, 1 per second by default (0.5 s, 1 s, 2 s or 5 s in settings; quality Low/Medium/High). Only the latest frame is kept in memory | Android's screen-capture consent pop-up (shown by the app when you turn the toggle on; the consent is kept for the life of the overlay service). If you cancel, the toggle stays off |
+| **Ear** | Short audio clips, default 5 s (2–15 s in settings). Encoded as AAC in `.m4a` at 24 kbit/s mono, so a 15 s clip is about 45 KB (well under 100 KB). Source: **Device sound** (`AudioPlaybackCapture`, Android 10+) or **Phone mic** (`AudioRecord`), chosen in the app | `RECORD_AUDIO` (both modes). Device-sound mode also needs the screen-capture consent, because Android ties audio playback capture to `MediaProjection` |
+| **Camera** | Rear camera JPEG stills. On request, and at most 1 frame per second while the toggle is on | `CAMERA` |
+
+Overlay buttons: tapping an off button opens the app so it can show the
+permission pop-up; tapping an on button turns that sense off at once. In the app
+the three switches do the same (switching on starts the permission ask,
+switching off stops the sense).
+
+Notes from Android:
+
+- **Apps can block audio capture.** With Device sound, an app can set
+  `allowAudioPlaybackCapture = false` (many do, e.g. calls and some streaming
+  apps), and then only silence is captured. System sounds and calls are never
+  captured. **Mic mode needs the microphone permission and picks up the room**,
+  including people talking near the phone.
+- Screen capture shows whatever is on the display at that moment, including
+  notifications and other apps. Android shows its own screen-cast icon in the
+  status bar while the projection is active.
+- If the user stops the projection from the status bar, the eye (and Ear in
+  device mode) turns off and the toggles reset.
+
+### What stays private
+
+Nothing is captured while a toggle is off. While it is on, only the newest item
+of each type is kept on the relay (one screen frame, one camera frame, one audio
+clip per device; older ones are overwritten), and the phone keeps only the
+latest screen/camera frame in memory. The relay is protected by the agent key
+and the device key; the local API is unchanged and still has no sense endpoints.
+
+### Sense endpoints on the relay
+
+Same keys, same `deviceId` and the same command flow as section 5. When a sense
+is off, the command comes back with `{"ok":false,"error":"eye is off"}` (or
+`"ear is off"`, `"camera is off"`).
+
+| Method and path | Key | Body / query | Result |
+| --- | --- | --- | --- |
+| `POST /agent/command` action `look` | agent | `{deviceId, action:"look"}` | queues a command; the phone takes one screen frame now and answers with `result.mediaType:"screen"`, `ts`, `mime`, `size`, `mediaId` |
+| `POST /agent/command` action `listen` | agent | `{deviceId, action:"listen", args:{seconds?}}` (2–15, default from app settings = 5) | queues a command; the phone records, encodes and answers with `result.mediaType:"audio"`, `ts`, `mime:"audio/mp4"`, `size`, `mediaId` |
+| `POST /agent/command` action `camera` | agent | `{deviceId, action:"camera"}` | queues a command; the phone takes a rear camera JPEG (at most 1 per second) and answers with `result.mediaType:"camera"`, `ts`, `mime`, `size`, `mediaId` |
+| `GET /agent/commands?id=<uuid>` | agent | — | the command; if its result has `mediaType` and `ts` and that is still the newest item of that type, `result.media` is attached: `{type, ts, mime, size, data}` (base64) |
+| `GET /agent/latest?deviceId=…&type=screen|audio|camera` | agent | — | newest item for that type: `{ok, deviceId, type, ts, mime, size, data}` (base64), or `404` `{"ok":false,"error":"no screen media yet"}` when none has arrived |
+| `POST /phone/media` | device | `{deviceId, type, ts?, data}` (`type` = `screen`/`audio`/`camera`, `data` = base64) | `200` `{ok, deviceId, type, ts, mime, size}`; stores only the newest item of that type for that device |
+
+Size caps (decoded bytes): screen JPEG 400,000, camera JPEG 600,000, audio
+200,000. Anything larger is rejected with `413` and a clear error, for example
+`{"ok":false,"error":"media too large: camera max 600000 (got 600001)"}`, and the
+previous newest item is kept. Media is stored in the same Durable Object; there
+is one `media:<deviceId>:<type>` record per type per device.
+
+While the Eye toggle is on, the phone uploads a fresh screen frame to
+`POST /phone/media` at the chosen rate (default 1 per second), even without a
+command, so `/agent/latest?...&type=screen` is always current. The Camera toggle
+does the same at most once per second. Audio is only sent when a `listen`
+command runs.
+
+### Curl examples for the senses
+
+```bash
+RELAY=https://sprite-pet-relay.joemobetta.com
+export AGENT_KEY='...'     # see relay/AGENT_ACCESS.md
+A="Authorization: Bearer $AGENT_KEY"
+```
+
+**See the screen (one picture now):**
+
+```bash
+# 1. ask for a screen frame
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"look"}'
+# -> {"ok":true,"id":"<uuid>","status":"queued"}
+
+# 2. wait ~2-3 s, then read the newest screen frame (base64 JPEG in .data)
+curl -s -H "$A" "$RELAY/agent/latest?deviceId=android-1&type=screen" > screen.json
+# or fetch the command and its attached media together:
+curl -s -H "$A" "$RELAY/agent/commands?id=<uuid>"
+# save the picture:  python3 -c "import json,base64;open('screen.jpg','wb').write(base64.b64decode(json.load(open('screen.json'))['data']))"
+```
+
+**Hear 5 seconds:**
+
+```bash
+# 1. ask for a 5 s clip (omit args.seconds to use the app's default, 5 s)
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"listen","args":{"seconds":5}}'
+# -> {"ok":true,"id":"<uuid>","status":"queued"}
+
+# 2. after ~7 s (5 s record + encode + upload), read the newest clip (.m4a)
+curl -s -H "$A" "$RELAY/agent/latest?deviceId=android-1&type=audio" > clip.json
+# save it:  python3 -c "import json,base64;open('clip.m4a','wb').write(base64.b64decode(json.load(open('clip.json'))['data']))"
+```
+
+**Take a camera picture:**
+
+```bash
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"camera"}'
+# after ~2 s:
+curl -s -H "$A" "$RELAY/agent/latest?deviceId=android-1&type=camera" > cam.json
+# save it:  python3 -c "import json,base64;open('cam.jpg','wb').write(base64.b64decode(json.load(open('cam.json'))['data']))"
+```
+
+The app state (`GET /state` and `GET /agent/state`) also reports the senses:
+`"senses":{"eye":false,"ear":false,"camera":false,"anyOn":false,"audioMode":"device","earSeconds":5,"eyeIntervalMs":1000,"jpegQuality":60}`.
+
+### What to tap on the phone to turn senses on
+
+1. With the overlay running and the relay connected, tap the **eye**, **ear** or
+   **cam** pill above the pet (or use the **Senses** switches in the app). The
+   app opens and shows the matching permission pop-up: screen capture consent
+   for Eye (and for Ear in Device sound mode), microphone permission for Ear,
+   camera permission for Camera.
+2. Allow it. The pill fills, a red dot appears on the pet, and the Senses line
+   shows the active senses.
+3. To stop, tap the filled pill again (or switch it off in the app). The red
+   dot goes away when no sense is on.
+
+Worker unit tests for the media side: `cd relay && node --test test/*.test.mjs`
+covers media auth (missing, wrong, swapped keys), the size caps with `413`,
+newest wins per type and per device, `404` when empty, the sense actions and the
+media attached to `GET /agent/commands?id=`.
+
+---
+
+## 7. Test on the phone
 
 1. Install the APK and open the app. The status card shows
    **Appear on top: granted** after you allow it.
@@ -641,7 +786,7 @@ curl -s -i $API/state
 
 ---
 
-## 7. Build from source
+## 8. Build from source
 
 Requirements: JDK 17, Android SDK (platform 35, build-tools 35.0.0), Gradle 8.9
 (the repo has no Gradle wrapper; use Gradle 8.9 or Android Studio).
@@ -676,7 +821,7 @@ app/src/main/java/com/mobetta/spritepet/
   PackDownloader.kt  pack download shared by the local API and the relay client
   RelayClient.kt     relay poller: poll, run command, post result, report state
 app/src/main/res/layout/activity_main.xml
-dist/sprite-pet-debug.apk        built debug APK (v1.1.1)
+dist/sprite-pet-debug.apk        built debug APK (v1.2.0)
   relay/
   AGENT_ACCESS.md    agent key + curl example (gitignored, never committed)
   src/index.js       Cloudflare Worker + Durable Object SpritePetRoom
@@ -688,7 +833,7 @@ site/                download page + APK deployment on Freebuff Sites
 
 ---
 
-## 8. Known limits (v1.1.1)
+## 9. Known limits (v1.2.0)
 
 - This build was compiled and its APK signature was checked, but it has not
   been run on a physical phone in this environment. Steps 1–11 above are the
@@ -715,3 +860,13 @@ device key default is compiled into the public APK/source for device
   personal device, not as a public queue service.
 - The v1.1.0 source archive on the site predates this rule: it has no keys
   (`AGENT_ACCESS.md` was written after it), and v1.1.1 archives skip the file.
+- Senses (v1.2.0) were compiled into the APK but have not been run on a real
+  phone in this environment: screen capture consent, audio encode and camera
+  capture need the on-device check above. `POST /phone/media`,
+  `GET /agent/latest` and the new actions were tested live with curl.
+- Screen capture, audio capture and camera run while the overlay service is
+  alive and the toggle is on; Android may stop a sense (and flip its toggle off)
+  if the permission is revoked or the projection is stopped from the status bar.
+- Screen/camera frames are JPEG at up to 640 px wide (camera up to 640 px
+  chosen from the camera's JPEG sizes); text in small UI may be hard to read.
+  Raise image quality in the app if needed.

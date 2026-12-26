@@ -43,7 +43,7 @@ class SpriteService : Service(), PetView.Listener {
 
     companion object {
         const val PORT = 8790
-        const val VERSION = "1.1.1"
+        const val VERSION = "1.2.0"
         const val ACTION_START = "com.mobetta.spritepet.action.START"
         const val ACTION_STOP = "com.mobetta.spritepet.action.STOP"
         private const val TAG = "SpritePetService"
@@ -79,6 +79,8 @@ class SpriteService : Service(), PetView.Listener {
     private var pack: SpritePack? = null
     private var server: SpriteServer? = null
     private var relay: RelayClient? = null
+    lateinit var senses: SenseManager
+        private set
     @Volatile
     private var relayStatus = "Relay: off"
     private var stateReady = false
@@ -110,6 +112,28 @@ class SpriteService : Service(), PetView.Listener {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         PackStore.ensureBuiltin(this)
         PackStore.apiKey(this)
+        // Senses always start off when the overlay service starts.
+        prefs.edit()
+            .putBoolean(PackStore.KEY_EYE_ON, false)
+            .putBoolean(PackStore.KEY_EAR_ON, false)
+            .putBoolean(PackStore.KEY_CAM_ON, false)
+            .apply()
+        senses = SenseManager(this) {
+            handler.post {
+                updatePetSenses()
+                updateNotification()
+            }
+        }
+        senses.onMedia = { type, mime, ts, bytes ->
+            val r = relay
+            if (r != null) {
+                try {
+                    r.uploadMedia(type, mime, ts, bytes)
+                } catch (e: Exception) {
+                    Log.w(TAG, "media upload failed: ${e.message}")
+                }
+            }
+        }
         pack = try {
             PackStore.loadActive(this)
         } catch (e: Exception) {
@@ -169,6 +193,10 @@ class SpriteService : Service(), PetView.Listener {
     override fun onDestroy() {
         destroyed = true
         handler.removeCallbacksAndMessages(null)
+        try {
+            senses.shutdown()
+        } catch (_: Exception) {
+        }
         relay?.stop()
         relay = null
         server?.stop()
@@ -202,6 +230,7 @@ class SpriteService : Service(), PetView.Listener {
         val v = PetView(this)
         v.listener = this
         v.setPack(p)
+        v.setSenseState(senses.eyeOn, senses.earOn, senses.camOn)
         sizeDp = PackStore.activeSizeDp(this)
         v.setSizeDp(sizeDp)
         view = v
@@ -418,6 +447,11 @@ class SpriteService : Service(), PetView.Listener {
         playReact()
     }
 
+    override fun onSenseTap(kind: String) {
+        if (destroyed || !stateReady) return
+        if (senseOn(kind)) disableSense(kind) else askSenseFromOverlay(kind)
+    }
+
     override fun onPetOneShotEnd() {
         reacting = false
         manualAnim = null
@@ -426,6 +460,105 @@ class SpriteService : Service(), PetView.Listener {
         currentAnim = p.resolve("idle").first
         nextWanderAt = SystemClock.uptimeMillis() + 1600 + random.nextInt(2000)
         view?.setAnimation("idle")
+    }
+
+    // ---- senses (eye, ear, camera) -----------------------------------------
+
+    fun senseOn(kind: String): Boolean = when (kind) {
+        "eye" -> senses.eyeOn
+        "ear" -> senses.earOn
+        else -> senses.camOn
+    }
+
+    /** Open the app so it can ask for the permission/consent the sense needs. */
+    private fun askSenseFromOverlay(kind: String) {
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .setAction(MainActivity.ACTION_ASK_SENSE)
+                    .putExtra(MainActivity.EXTRA_SENSE, kind)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "could not open the app for sense permission: ${e.message}")
+        }
+    }
+
+    /** Turn a sense on after the app got the needed permission/consent. Main thread only. */
+    fun enableSense(kind: String, resultCode: Int = 0, data: Intent? = null) {
+        if (destroyed) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { enableSense(kind, resultCode, data) }
+            return
+        }
+        try {
+            when (kind) {
+                "eye" -> senses.setEye(true, resultCode, data)
+                "ear" -> senses.setEar(true, resultCode, data)
+                "camera" -> senses.setCam(true)
+                else -> return
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, e.message ?: "Could not turn the sense on", Toast.LENGTH_LONG).show()
+            return
+        }
+        afterSenseChange()
+    }
+
+    fun disableSense(kind: String) {
+        if (destroyed) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { disableSense(kind) }
+            return
+        }
+        when (kind) {
+            "eye" -> senses.setEye(false)
+            "ear" -> senses.setEar(false)
+            "camera" -> senses.setCam(false)
+        }
+        afterSenseChange()
+    }
+
+    private fun afterSenseChange() {
+        applyForegroundTypes()
+        updatePetSenses()
+        updateNotification()
+    }
+
+    private fun updatePetSenses() {
+        view?.setSenseState(senses.eyeOn, senses.earOn, senses.camOn)
+    }
+
+    fun sensesSummary(): String {
+        val on = ArrayList<String>()
+        if (senses.eyeOn) on.add("eye")
+        if (senses.earOn) on.add("ear")
+        if (senses.camOn) on.add("camera")
+        return if (on.isEmpty()) "off" else on.joinToString(", ")
+    }
+
+    /** Keep the foreground service types in step with the senses that are on (Android 10+). */
+    private fun applyForegroundTypes() {
+        if (!foregroundStarted) return
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                if (senses.needsProjection()) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (senses.earOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (senses.camOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                startForeground(NOTIF_ID, buildNotification(), t)
+            } else if (Build.VERSION.SDK_INT >= 29) {
+                var t = 0
+                if (senses.needsProjection()) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (Build.VERSION.SDK_INT >= 30) {
+                    if (senses.earOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    if (senses.camOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+                if (t != 0) startForeground(NOTIF_ID, buildNotification(), t)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "could not update foreground types: ${e.message}")
+        }
     }
 
     // ---- calls from the app UI (main thread) -------------------------------
@@ -545,7 +678,7 @@ class SpriteService : Service(), PetView.Listener {
         relay?.stop()
         relay = null
         if (PackStore.relayEnabled(this)) {
-            val c = RelayClient(this, api) { s ->
+            val c = RelayClient(this, api, senses) { s ->
                 relayStatus = s
                 handler.post { updateNotification() }
             }
@@ -629,6 +762,15 @@ class SpriteService : Service(), PetView.Listener {
             .put("bubbleRemainingMs", if (bubble.isEmpty()) 0 else (bubbleUntil - now).coerceAtLeast(0))
             .put("screen", JSONObject().put("width", b.width()).put("height", b.height()))
             .put("api", JSONObject().put("running", s?.isRunning == true).put("port", PORT))
+            .put("senses", JSONObject()
+                .put("eye", senses.eyeOn)
+                .put("ear", senses.earOn)
+                .put("camera", senses.camOn)
+                .put("anyOn", senses.eyeOn || senses.earOn || senses.camOn)
+                .put("audioMode", PackStore.audioMode(this))
+                .put("earSeconds", PackStore.earSeconds(this))
+                .put("eyeIntervalMs", PackStore.eyeIntervalMs(this))
+                .put("jpegQuality", PackStore.jpegQuality(this)))
     }
 
     private fun doAnim(rawName: String): JSONObject {
@@ -749,10 +891,12 @@ class SpriteService : Service(), PetView.Listener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val api = if (server?.isRunning == true) "API on :$PORT" else "API off"
+        val sn = sensesSummary()
+        val sensesText = if (sn == "off") "senses off" else "senses on: $sn"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_pet)
             .setContentTitle("Sprite Pet")
-            .setContentText("${pack?.name ?: "sprite"} • $api • tap Stop to hide")
+            .setContentText("${pack?.name ?: "sprite"} • $api • $sensesText")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

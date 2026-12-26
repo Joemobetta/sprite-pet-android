@@ -280,7 +280,7 @@ test("queue is capped at 50 commands per device", async () => {
 });
 
 test("state reporting and agent state", async () => {
-  const { env, relay } = makeEnv();
+  const { env, relay, storage } = makeEnv();
 
   // nothing reported yet
   let st = await callJson(env, "GET", "/agent/state?deviceId=android-1", { key: AGENT_KEY });
@@ -313,7 +313,7 @@ test("state reporting and agent state", async () => {
   assert.equal((await callJson(env, "POST", "/phone/state", { key: DEVICE_KEY, body: { deviceId: "android-1", state: "x" } })).status, 400);
 
   // an old last-seen time is reported as offline
-  await relay.storage.put("seen:android-3", Date.now() - 120000);
+  await storage.put("seen:android-3", Date.now() - 120000);
   st = await callJson(env, "GET", "/agent/state?deviceId=android-3", { key: AGENT_KEY });
   assert.equal(st.json.online, false);
 });
@@ -358,4 +358,153 @@ test("method and route errors are clear JSON", async () => {
   assert.equal(r.status, 400);
   r = await callJson(env, "POST", "/agent/command", { key: AGENT_KEY, body: { deviceId: "android-1", action: "say", args: { text: "x".repeat(70000) } } });
   assert.equal(r.status, 400);
+});
+
+test("media: auth, size cap, latest wins, 404 when empty, newest only", async () => {
+  const { env, relay, storage } = makeEnv();
+  const b64 = (s) => Buffer.from(s).toString("base64");
+  const post = (body, key = DEVICE_KEY) => callJson(env, "POST", "/phone/media", { key, body });
+  const latest = (query, key = AGENT_KEY) => callJson(env, "GET", "/agent/latest?" + query, { key });
+
+  // empty -> 404 with a clear message
+  let r = await latest("deviceId=android-1&type=screen");
+  assert.equal(r.status, 404);
+  assert.equal(r.json.ok, false);
+  assert.match(r.json.error, /no screen media/);
+
+  // auth: missing, wrong, or swapped keys are rejected on both sides
+  assert.equal((await latest("deviceId=android-1&type=screen", null)).status, 401);
+  assert.equal((await latest("deviceId=android-1&type=screen", DEVICE_KEY)).status, 401);
+  assert.equal((await post({ deviceId: "android-1", type: "screen", data: b64("x") }, null)).status, 401);
+  assert.equal((await post({ deviceId: "android-1", type: "screen", data: b64("x") }, AGENT_KEY)).status, 401);
+
+  // validation
+  assert.equal((await post({ deviceId: "android-1", type: "video", data: b64("x") })).status, 400);
+  assert.equal((await post({ deviceId: "bad id!", type: "screen", data: b64("x") })).status, 400);
+  assert.equal((await post({ deviceId: "android-1", type: "screen" })).status, 400);
+  assert.equal((await post({ deviceId: "android-1", type: "screen", data: "not base64!!" })).status, 400);
+  assert.equal((await latest("deviceId=android-1&type=video")).status, 400);
+  assert.equal((await latest("type=screen")).status, 400);
+
+  // newest screen frame wins
+  r = await post({ deviceId: "android-1", type: "screen", ts: 1000, data: b64("jpeg-one") });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.type, "screen");
+  assert.equal(r.json.ts, 1000);
+  assert.equal(r.json.mime, "image/jpeg");
+  assert.equal(r.json.size, 8);
+
+  r = await latest("deviceId=android-1&type=screen");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ts, 1000);
+  assert.equal(r.json.data, b64("jpeg-one"));
+
+  r = await post({ deviceId: "android-1", type: "screen", ts: 2000, data: b64("jpeg-two!") });
+  assert.equal(r.status, 200);
+  r = await latest("deviceId=android-1&type=screen");
+  assert.equal(r.json.ts, 2000);
+  assert.equal(r.json.size, 9);
+  assert.equal(r.json.data, b64("jpeg-two!"));
+
+  // camera and audio are stored separately per device
+  await post({ deviceId: "android-1", type: "camera", ts: 3000, data: b64("cam") });
+  await post({ deviceId: "android-1", type: "audio", ts: 4000, data: b64("m4a-data") });
+  r = await latest("deviceId=android-1&type=camera");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.mime, "image/jpeg");
+  assert.equal(r.json.data, b64("cam"));
+  r = await latest("deviceId=android-1&type=audio");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.mime, "audio/mp4");
+  assert.equal(r.json.data, b64("m4a-data"));
+
+  // other device still has nothing
+  assert.equal((await latest("deviceId=android-2&type=screen")).status, 404);
+
+  // only three media records are kept (one per type) for android-1
+  const keys = [...(await storage.list({ prefix: "media:android-1:" })).keys()].sort();
+  assert.deepEqual(keys, ["media:android-1:audio", "media:android-1:camera", "media:android-1:screen"]);
+
+  // size cap: oversized is rejected with 413 and does not replace the newest item
+  const big = Buffer.alloc(400001, 65).toString("base64");
+  r = await post({ deviceId: "android-1", type: "screen", ts: 5000, data: big });
+  assert.equal(r.status, 413);
+  assert.equal(r.json.ok, false);
+  assert.match(r.json.error, /too large/);
+  const camBig = Buffer.alloc(600001, 65).toString("base64");
+  assert.equal((await post({ deviceId: "android-1", type: "camera", ts: 5000, data: camBig })).status, 413);
+  const audioBig = Buffer.alloc(200001, 65).toString("base64");
+  assert.equal((await post({ deviceId: "android-1", type: "audio", ts: 5000, data: audioBig })).status, 413);
+  r = await latest("deviceId=android-1&type=screen");
+  assert.equal(r.json.ts, 2000);
+  assert.equal(r.json.data, b64("jpeg-two!"));
+
+  // exactly at the cap is accepted for audio
+  const atCap = Buffer.alloc(200000, 66).toString("base64");
+  assert.equal((await post({ deviceId: "android-1", type: "audio", ts: 6000, data: atCap })).status, 200);
+});
+
+test("sense actions: validation, media result attachment and media id", async () => {
+  const { env } = makeEnv();
+  const b64 = (s) => Buffer.from(s).toString("base64");
+  const send = (action, args) =>
+    callJson(env, "POST", "/agent/command", { key: AGENT_KEY, body: { deviceId: "android-1", action, args } });
+
+  assert.equal((await send("look")).status, 200);
+  assert.equal((await send("look", {})).status, 200);
+  assert.equal((await send("camera")).status, 200);
+  assert.equal((await send("listen")).status, 200);
+  assert.equal((await send("listen", { seconds: 5 })).status, 200);
+  assert.equal((await send("listen", { seconds: 2 })).status, 200);
+  assert.equal((await send("listen", { seconds: 15 })).status, 200);
+  assert.equal((await send("listen", { seconds: 1 })).status, 400);
+  assert.equal((await send("listen", { seconds: 16 })).status, 400);
+  assert.equal((await send("listen", { seconds: "5" })).status, 400);
+
+  // drain the commands queued by the validation checks above
+  await callJson(env, "GET", "/phone/poll?deviceId=android-1", { key: DEVICE_KEY });
+
+  // agent queues look; phone takes its element, uploads a frame, reports the result
+  const id = await enqueue(env, "look", {});
+  let r = await callJson(env, "GET", "/phone/poll?deviceId=android-1", { key: DEVICE_KEY });
+  assert.equal(r.json.commands.length, 1);
+  assert.equal(r.json.commands[0].action, "look");
+
+  r = await callJson(env, "POST", "/phone/media", { key: DEVICE_KEY, body: { deviceId: "android-1", type: "screen", ts: 777, data: b64("screen-jpeg") } });
+  assert.equal(r.status, 200);
+  r = await callJson(env, "POST", "/phone/result", {
+    key: DEVICE_KEY,
+    body: { deviceId: "android-1", id, ok: true, result: { mediaType: "screen", ts: 777, mime: "image/jpeg", size: 11, mediaId: "screen:777" } },
+  });
+  assert.equal(r.json.status, "done");
+
+  // fetching the command attaches the matching media bytes
+  r = await callJson(env, "GET", "/agent/commands?id=" + encodeURIComponent(id), { key: AGENT_KEY });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.command.result.mediaId, "screen:777");
+  assert.equal(r.json.command.result.media.type, "screen");
+  assert.equal(r.json.command.result.media.ts, 777);
+  assert.equal(r.json.command.result.media.data, b64("screen-jpeg"));
+
+  // when the newest media no longer matches the command timestamp, no stale bytes are attached
+  await callJson(env, "POST", "/phone/media", { key: DEVICE_KEY, body: { deviceId: "android-1", type: "screen", ts: 888, data: b64("newer") } });
+  r = await callJson(env, "GET", "/agent/commands?id=" + encodeURIComponent(id), { key: AGENT_KEY });
+  assert.equal(r.json.command.result.media, undefined);
+
+  // the commands list does not inline media bytes
+  r = await callJson(env, "GET", "/agent/commands?deviceId=android-1", { key: AGENT_KEY });
+  assert.equal(r.json.commands[0].result.media, undefined);
+
+  // a sense that is off comes back as a command error with a clear message
+  const id2 = await enqueue(env, "listen", { seconds: 5 });
+  await callJson(env, "GET", "/phone/poll?deviceId=android-1", { key: DEVICE_KEY });
+  r = await callJson(env, "POST", "/phone/result", { key: DEVICE_KEY, body: { deviceId: "android-1", id: id2, ok: false, error: "ear is off" } });
+  assert.equal(r.json.status, "error");
+  r = await callJson(env, "GET", "/agent/commands?id=" + encodeURIComponent(id2), { key: AGENT_KEY });
+  assert.equal(r.json.command.status, "error");
+  assert.equal(r.json.command.error, "ear is off");
+
+  // method checks for the new routes
+  assert.equal((await callJson(env, "POST", "/agent/latest?deviceId=android-1&type=screen", { key: AGENT_KEY })).status, 405);
+  assert.equal((await callJson(env, "GET", "/phone/media", { key: DEVICE_KEY })).status, 405);
 });

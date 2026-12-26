@@ -252,9 +252,115 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="Relay: off"
+                            android:text="Relay: off"
+                android:textColor="@color/ink"
+                android:textSize="14sp" />
+
+        <!-- Senses -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="Senses (eyes, ears, camera)"
+            android:textColor="@color/ink"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvSenses"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Senses: off"
             android:textColor="@color/ink"
             android:textSize="14sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchEye"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Eye: let the agent see the screen (asks for screen capture consent; off by default)"
+            android:textColor="@color/ink"
+            android:textSize="14sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchEar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Ear: let the agent hear short clips (asks for microphone permission; off by default)"
+            android:textColor="@color/ink"
+            android:textSize="14sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchCam"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Camera: let the agent take rear camera pictures (asks for camera permission; off by default)"
+            android:textColor="@color/ink"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Ear source"
+            android:textColor="#5A6270"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/spEarMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Clip length (when the agent does not ask for a length)"
+            android:textColor="#5A6270"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/spEarSeconds"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Eye frame rate"
+            android:textColor="#5A6270"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/spEyeRate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Image quality (screen and camera)"
+            android:textColor="#5A6270"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/spQuality"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Nothing is captured while a toggle is off. When any sense is on, a red dot shows on the pet, and the overlay shows eye / ear / cam buttons."
+            android:textColor="#5A6270"
+            android:textSize="12sp" />
 
         <!-- Tests -->
         <TextView
@@ -329,7 +435,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
             android:gravity="center"
-            android:text="Mobetta • Sprite Pet 1.1.1"
+                            android:text="Mobetta • Sprite Pet 1.2.0"
             android:textColor="#8A929E"
             android:textSize="11sp" />
     </LinearLayout>

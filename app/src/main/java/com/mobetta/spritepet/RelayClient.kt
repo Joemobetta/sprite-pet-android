@@ -1,6 +1,7 @@
 package com.mobetta.spritepet
 
 import android.content.Context
+import android.util.Base64
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class RelayClient(
     private val ctx: Context,
     private val api: SpriteServer.Api,
+    private val senses: SenseManager?,
     private val onStatus: (String) -> Unit
 ) {
     private val running = AtomicBoolean(false)
@@ -109,12 +111,48 @@ class RelayClient(
                     val p = PackDownloader.fetch(args)
                     api.installPack(p.jsonText, p.sheetBytes, p.source)
                 }
+                "look" -> withMedia("screen", senses?.screenFrame() ?: throw ApiException(503, "senses are not ready"))
+                "camera" -> withMedia("camera", senses?.cameraFrame() ?: throw ApiException(503, "senses are not ready"))
+                "listen" -> {
+                    val secs = if (args.has("seconds") && !args.isNull("seconds")) {
+                        args.optDouble("seconds", Double.NaN).let { if (it.isNaN()) PackStore.earSeconds(ctx).toDouble() else it }
+                    } else PackStore.earSeconds(ctx).toDouble()
+                    withMedia("audio", senses?.listen(secs.toInt().coerceIn(2, 15)) ?: throw ApiException(503, "senses are not ready"))
+                }
                 else -> throw ApiException(400, "unknown action '$action'")
             }
             sendResult(id, true, result, null)
         } catch (e: Exception) {
             sendResult(id, false, null, e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    /** Upload one frame or clip to /phone/media and return the command result that points at it. */
+    private fun withMedia(type: String, f: SenseManager.Frame): JSONObject {
+        val up = uploadMedia(type, f.mime, f.ts, f.bytes)
+        return JSONObject()
+            .put("ok", true)
+            .put("mediaType", type)
+            .put("type", type)
+            .put("ts", f.ts)
+            .put("mime", f.mime)
+            .put("size", up.optInt("size", f.bytes.size))
+            .put("mediaId", "$type:${f.ts}")
+    }
+
+    /** POST /phone/media. Also used by the periodic screen/camera ticker. */
+    fun uploadMedia(type: String, mime: String, ts: Long, bytes: ByteArray): JSONObject {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val body = JSONObject()
+            .put("deviceId", deviceId)
+            .put("type", type)
+            .put("ts", ts)
+            .put("data", b64)
+        val reply = request("POST", "/phone/media", body) ?: throw ApiException(502, "empty reply from relay")
+        if (!reply.optBoolean("ok", false)) {
+            throw ApiException(400, reply.optString("error", "relay rejected the media"))
+        }
+        return reply
     }
 
     private fun sendResult(id: String, ok: Boolean, result: JSONObject?, error: String?) {

@@ -1,6 +1,7 @@
 package com.mobetta.spritepet
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,12 +10,16 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +29,11 @@ import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val ACTION_ASK_SENSE = "com.mobetta.spritepet.action.ASK_SENSE"
+        const val EXTRA_SENSE = "sense"
+    }
 
     private lateinit var prefs: SharedPreferences
     private lateinit var tvOverlay: TextView
@@ -38,6 +48,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etDeviceId: EditText
     private lateinit var etDeviceKey: EditText
     private lateinit var switchRelay: SwitchCompat
+    private lateinit var switchEye: SwitchCompat
+    private lateinit var switchEar: SwitchCompat
+    private lateinit var switchCam: SwitchCompat
+    private lateinit var tvSenses: TextView
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
     private lateinit var switchApi: SwitchCompat
@@ -46,6 +60,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingJsonUri: Uri? = null
     private var pendingSheetUri: Uri? = null
     private var resumed = false
+    private var pendingSense: String? = null
+    private var updatingSenses = false
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -73,6 +89,42 @@ class MainActivity : AppCompatActivity() {
 
     private val requestNotif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    // ---- sense permission launchers ----------------------------------------
+
+    private val screenCap = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val kind = pendingSense
+        pendingSense = null
+        val svc = SpriteService.instance
+        if (res.resultCode == Activity.RESULT_OK && res.data != null && kind != null && svc != null) {
+            svc.enableSense(kind, res.resultCode, res.data)
+        } else {
+            toast("Screen capture was not allowed; the toggle stays off")
+        }
+        refreshSenseUi()
+    }
+
+    private val micPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val kind = pendingSense
+        if (!granted) {
+            pendingSense = null
+            toast("Microphone permission is needed for the ear")
+            refreshSenseUi()
+            return@registerForActivityResult
+        }
+        if (kind == "ear") continueEar() else pendingSense = null
+    }
+
+    private val camPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val kind = pendingSense
+        pendingSense = null
+        if (granted && kind == "camera") {
+            SpriteService.instance?.enableSense("camera")
+        } else if (!granted) {
+            toast("Camera permission is needed for the camera sense")
+        }
+        refreshSenseUi()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -97,6 +149,10 @@ class MainActivity : AppCompatActivity() {
         etDeviceId = findViewById(R.id.etDeviceId)
         etDeviceKey = findViewById(R.id.etDeviceKey)
         switchRelay = findViewById(R.id.switchRelay)
+        switchEye = findViewById(R.id.switchEye)
+        switchEar = findViewById(R.id.switchEar)
+        switchCam = findViewById(R.id.switchCam)
+        tvSenses = findViewById(R.id.tvSenses)
         val btnSaveRelay = findViewById<Button>(R.id.btnSaveRelay)
 
         val btnPermission = findViewById<Button>(R.id.btnPermission)
@@ -169,7 +225,176 @@ class MainActivity : AppCompatActivity() {
         btnLeft.setOnClickListener { withService { it.uiMoveBy(-step) } }
         btnRight.setOnClickListener { withService { it.uiMoveBy(step) } }
 
+        // Senses: three toggles + settings. Each toggle asks for its own permission.
+        switchEye.setOnCheckedChangeListener { _, checked ->
+            if (updatingSenses) return@setOnCheckedChangeListener
+            if (checked) askSense("eye") else {
+                SpriteService.instance?.disableSense("eye")
+                refreshSenseUi()
+            }
+        }
+        switchEar.setOnCheckedChangeListener { _, checked ->
+            if (updatingSenses) return@setOnCheckedChangeListener
+            if (checked) askSense("ear") else {
+                SpriteService.instance?.disableSense("ear")
+                refreshSenseUi()
+            }
+        }
+        switchCam.setOnCheckedChangeListener { _, checked ->
+            if (updatingSenses) return@setOnCheckedChangeListener
+            if (checked) askSense("camera") else {
+                SpriteService.instance?.disableSense("camera")
+                refreshSenseUi()
+            }
+        }
+        val earSecs = intArrayOf(2, 3, 4, 5, 6, 8, 10, 15)
+        val eyeRates = intArrayOf(500, 1000, 2000, 5000)
+        val quals = intArrayOf(40, 60, 80)
+        setupSpinner(
+            R.id.spEarMode,
+            listOf("Device sound (Android 10+)", "Phone mic"),
+            if (PackStore.audioMode(this) == PackStore.AUDIO_MODE_MIC) 1 else 0
+        ) { pos ->
+            val m = if (pos == 1) PackStore.AUDIO_MODE_MIC else PackStore.AUDIO_MODE_DEVICE
+            if (m != PackStore.audioMode(this)) {
+                prefs.edit().putString(PackStore.KEY_AUDIO_MODE, m).apply()
+                val svc = SpriteService.instance
+                if (svc != null && svc.senseOn("ear")) {
+                    svc.disableSense("ear")
+                    toast("Ear turned off; turn it on again to use the new source")
+                    refreshSenseUi()
+                }
+            }
+        }
+        setupSpinner(
+            R.id.spEarSeconds,
+            earSecs.map { "$it s" },
+            earSecs.indexOf(PackStore.earSeconds(this)).coerceAtLeast(0)
+        ) { pos -> prefs.edit().putInt(PackStore.KEY_EAR_SECONDS, earSecs[pos]).apply() }
+        setupSpinner(
+            R.id.spEyeRate,
+            listOf("0.5 s (2 frames/s)", "1 s (1 frame/s)", "2 s", "5 s"),
+            eyeRates.indexOf(PackStore.eyeIntervalMs(this)).coerceAtLeast(0)
+        ) { pos -> prefs.edit().putInt(PackStore.KEY_EYE_INTERVAL_MS, eyeRates[pos]).apply() }
+        setupSpinner(
+            R.id.spQuality,
+            listOf("Low", "Medium", "High"),
+            quals.indexOf(PackStore.jpegQuality(this)).coerceAtLeast(0)
+        ) { pos -> prefs.edit().putInt(PackStore.KEY_JPEG_QUALITY, quals[pos]).apply() }
+
         updateUi()
+        handleAskIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAskIntent(intent)
+    }
+
+    private fun handleAskIntent(intent: Intent?) {
+        if (intent?.action != ACTION_ASK_SENSE) return
+        val kind = intent.getStringExtra(EXTRA_SENSE) ?: return
+        intent.action = null
+        seekSize.post { askSense(kind) }
+    }
+
+    private fun setupSpinner(id: Int, labels: List<String>, selected: Int, onPick: (Int) -> Unit) {
+        val sp = findViewById<Spinner>(id)
+        val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        sp.adapter = ad
+        sp.setSelection(selected.coerceIn(0, labels.size - 1), false)
+        sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                onPick(position)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    private fun hasPerm(p: String): Boolean =
+        ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    /** Ask for the permission or consent that [kind] needs, then let the service turn it on. */
+    private fun askSense(kind: String) {
+        if (SpriteService.instance == null) {
+            toast("Start the overlay first")
+            refreshSenseUi()
+            return
+        }
+        pendingSense = kind
+        when (kind) {
+            "eye" -> launchProjection()
+            "camera" -> {
+                if (hasPerm(Manifest.permission.CAMERA)) {
+                    pendingSense = null
+                    SpriteService.instance?.enableSense("camera")
+                    refreshSenseUi()
+                } else {
+                    try {
+                        camPerm.launch(Manifest.permission.CAMERA)
+                    } catch (e: Exception) {
+                        pendingSense = null
+                        toast("Camera permission could not be requested")
+                        refreshSenseUi()
+                    }
+                }
+            }
+            "ear" -> {
+                if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
+                    try {
+                        micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                    } catch (e: Exception) {
+                        pendingSense = null
+                        toast("Microphone permission could not be requested")
+                        refreshSenseUi()
+                    }
+                } else {
+                    continueEar()
+                }
+            }
+        }
+    }
+
+    private fun continueEar() {
+        val svc = SpriteService.instance
+        if (svc == null) {
+            pendingSense = null
+            toast("Start the overlay first")
+            refreshSenseUi()
+            return
+        }
+        if (PackStore.audioMode(this) == PackStore.AUDIO_MODE_MIC) {
+            pendingSense = null
+            svc.enableSense("ear")
+            refreshSenseUi()
+            return
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            pendingSense = null
+            toast("Device sound needs Android 10 or newer; use Phone mic instead")
+            refreshSenseUi()
+            return
+        }
+        pendingSense = "ear"
+        launchProjection()
+    }
+
+    private fun launchProjection() {
+        try {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            screenCap.launch(mgr.createScreenCaptureIntent())
+        } catch (e: Exception) {
+            pendingSense = null
+            toast("Screen capture is not available on this phone")
+            refreshSenseUi()
+        }
+    }
+
+    private fun refreshSenseUi() {
+        updateUi()
+        seekSize.postDelayed({ updateUi() }, 500)
     }
 
     override fun onResume() {
@@ -210,6 +435,24 @@ class MainActivity : AppCompatActivity() {
             running -> SpriteService.instance?.relayStatusText() ?: "Relay: connecting…"
             else -> "Relay: on (connects when the overlay is running)"
         }
+        val svc = SpriteService.instance
+        val eyeOn = running && svc != null && svc.senseOn("eye")
+        val earOn = running && svc != null && svc.senseOn("ear")
+        val camOn = running && svc != null && svc.senseOn("camera")
+        updatingSenses = true
+        switchEye.isChecked = eyeOn
+        switchEar.isChecked = earOn
+        switchCam.isChecked = camOn
+        updatingSenses = false
+        switchEye.isEnabled = running
+        switchEar.isEnabled = running
+        switchCam.isEnabled = running
+        tvSenses.text = when {
+            !running -> "Senses: off (senses work while the overlay runs)"
+            eyeOn || earOn || camOn -> "Senses: ${svc?.sensesSummary() ?: "off"}"
+            else -> "Senses: off"
+        }
+
         val key = PackStore.apiKey(this)
         if (tvKey.text.toString() != key) tvKey.text = key
 

@@ -31,6 +31,16 @@ object PackStore {
     const val KEY_RELAY_URL = "relay_url"
     const val KEY_DEVICE_ID = "device_id"
     const val KEY_DEVICE_KEY = "device_key"
+    const val KEY_EYE_ON = "eye_on"
+    const val KEY_EAR_ON = "ear_on"
+    const val KEY_CAM_ON = "cam_on"
+    const val KEY_AUDIO_MODE = "audio_mode"
+    const val KEY_EAR_SECONDS = "ear_seconds"
+    const val KEY_EYE_INTERVAL_MS = "eye_interval_ms"
+    const val KEY_JPEG_QUALITY = "jpeg_quality"
+
+    const val AUDIO_MODE_DEVICE = "device"
+    const val AUDIO_MODE_MIC = "mic"
 
     const val DEFAULT_RELAY_URL = "https://sprite-pet-relay.joemobetta.com"
     const val DEFAULT_DEVICE_ID = "android-1"
@@ -74,6 +84,24 @@ object PackStore {
 
     fun deviceKey(ctx: Context): String =
         prefs(ctx).getString(KEY_DEVICE_KEY, null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_DEVICE_KEY
+
+    // ---- senses (eye, ear, camera) -----------------------------------------
+
+    /** Screen frame interval in ms while the eye is on (default 1 frame per second). */
+    fun eyeIntervalMs(ctx: Context): Int =
+        prefs(ctx).getInt(KEY_EYE_INTERVAL_MS, 1000).coerceIn(500, 5000)
+
+    /** JPEG quality for screen and camera frames (default 60). */
+    fun jpegQuality(ctx: Context): Int = prefs(ctx).getInt(KEY_JPEG_QUALITY, 60).coerceIn(30, 90)
+
+    /** Default clip length for listen in seconds (2-15, default 5). */
+    fun earSeconds(ctx: Context): Int = prefs(ctx).getInt(KEY_EAR_SECONDS, 5).coerceIn(2, 15)
+
+    /** "device" = device sound capture (Android 10+), "mic" = phone microphone. */
+    fun audioMode(ctx: Context): String {
+        val m = prefs(ctx).getString(KEY_AUDIO_MODE, AUDIO_MODE_DEVICE)
+        return if (m == AUDIO_MODE_MIC) AUDIO_MODE_MIC else AUDIO_MODE_DEVICE
+    }
 
     fun packDir(ctx: Context, id: String): File = File(packsDir(ctx), id)
 

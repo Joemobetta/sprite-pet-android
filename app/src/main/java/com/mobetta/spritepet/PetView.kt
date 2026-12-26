@@ -36,6 +36,8 @@ class PetView(context: Context) : View(context) {
         fun onPetTap()
         /** A one-shot animation (react, or any loop=false animation) reached its last frame. */
         fun onPetOneShotEnd()
+        /** One of the small sense buttons ("eye", "ear", "camera") was tapped. */
+        fun onSenseTap(kind: String)
     }
 
     var listener: Listener? = null
@@ -88,6 +90,25 @@ class PetView(context: Context) : View(context) {
     private val bubbleRect = RectF()
     private val pointerPath = Path()
 
+    // Senses: three small buttons at the top of the view and a dot on the pet when any is on.
+    private var senseEye = false
+    private var senseEar = false
+    private var senseCam = false
+    private var pressedSense = -1
+    private val senseRects = Array(3) { RectF() }
+    private val senseFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val senseText = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 10f * density
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val dotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFFFF3B30.toInt() }
+    private val dotStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        color = 0xFFFFFFFF.toInt()
+    }
+
     private val MAX_BUBBLE_LINES = 2
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downRawX = 0f
@@ -128,6 +149,16 @@ class PetView(context: Context) : View(context) {
         val next = text ?: ""
         if (next != bubble) {
             bubble = next
+            invalidate()
+        }
+    }
+
+    /** Current state of the three senses; draws the buttons and the on-pet dot. */
+    fun setSenseState(eye: Boolean, ear: Boolean, cam: Boolean) {
+        if (eye != senseEye || ear != senseEar || cam != senseCam) {
+            senseEye = eye
+            senseEar = ear
+            senseCam = cam
             invalidate()
         }
     }
@@ -220,6 +251,49 @@ class PetView(context: Context) : View(context) {
         canvas.drawBitmap(p.sheet, srcRect, dstRect, spritePaint)
 
         if (bubble.isNotEmpty()) drawBubble(canvas, left + sw / 2f, top - 3f * density)
+
+        // A small red dot on the pet whenever any sense is on.
+        if (senseEye || senseEar || senseCam) {
+            val cx = left + sw - 5f * density
+            val cy = top + 5f * density
+            canvas.drawCircle(cx, cy, 5f * density, dotFill)
+            canvas.drawCircle(cx, cy, 5f * density, dotStroke)
+        }
+
+        drawSenseButtons(canvas)
+    }
+
+    private val senseLabels = arrayOf("eye", "ear", "cam")
+    private val senseKinds = arrayOf("eye", "ear", "camera")
+    private val senseActiveColors = intArrayOf(0xFF3FA7FF.toInt(), 0xFFFFB84D.toInt(), 0xFFB58CFF.toInt())
+
+    private fun drawSenseButtons(canvas: Canvas) {
+        val bw = 36f * density
+        val bh = 20f * density
+        val gap = 4f * density
+        val total = bw * 3f + gap * 2f
+        val startX = ((width - total) / 2f).coerceAtLeast(2f * density)
+        val topY = 2f * density
+        val active = booleanArrayOf(senseEye, senseEar, senseCam)
+        for (i in 0..2) {
+            val l = startX + i * (bw + gap)
+            senseRects[i].set(l, topY, l + bw, topY + bh)
+            val on = active[i]
+            val pressed = pressedSense == i
+            senseFill.color = if (on) senseActiveColors[i] else if (pressed) 0xE624304D.toInt() else 0xCC172038.toInt()
+            canvas.drawRoundRect(senseRects[i], bh / 2f, bh / 2f, senseFill)
+            if (!on) {
+                senseFill.style = Paint.Style.STROKE
+                senseFill.strokeWidth = 1.2f * density
+                senseFill.color = 0x993FA7FF.toInt()
+                canvas.drawRoundRect(senseRects[i], bh / 2f, bh / 2f, senseFill)
+                senseFill.style = Paint.Style.FILL
+            }
+            senseText.color = if (on) 0xFF172038.toInt() else 0xFFD7E3F4.toInt()
+            val fm = senseText.fontMetrics
+            val baseline = senseRects[i].centerY() - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(senseLabels[i], senseRects[i].centerX(), baseline, senseText)
+        }
     }
 
     private fun drawBubble(canvas: Canvas, cx: Float, bottom: Float) {
@@ -284,6 +358,12 @@ class PetView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                for (i in 0..2) {
+                    if (senseRects[i].contains(event.x, event.y)) {
+                        pressedSense = i
+                        return true
+                    }
+                }
                 downRawX = event.rawX
                 downRawY = event.rawY
                 lastRawX = downRawX
@@ -293,6 +373,7 @@ class PetView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (pressedSense >= 0) return true
                 if (!dragging) {
                     if (abs(event.rawX - downRawX) > touchSlop || abs(event.rawY - downRawY) > touchSlop) {
                         dragging = true
@@ -308,6 +389,13 @@ class PetView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                if (pressedSense >= 0) {
+                    val i = pressedSense
+                    pressedSense = -1
+                    if (senseRects[i].contains(event.x, event.y)) listener?.onSenseTap(senseKinds[i])
+                    invalidate()
+                    return true
+                }
                 if (dragging) {
                     dragging = false
                     listener?.onPetDragEnd()
@@ -317,6 +405,11 @@ class PetView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (pressedSense >= 0) {
+                    pressedSense = -1
+                    invalidate()
+                    return true
+                }
                 if (dragging) {
                     dragging = false
                     listener?.onPetDragEnd()
