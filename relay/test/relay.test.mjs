@@ -712,3 +712,150 @@ test("agents: disable and enable one agent from admin and from the phone, delete
   assert.equal((await owner("DELETE", "/admin/nope")).status, 404);
   assert.equal((await owner("GET", "/admin/agents/x/enabled")).status, 405);
 });
+
+test("chat: auth, store on agent chat and phone reply, read with since cursor", async () => {
+  const { env } = makeEnv();
+  const agent = (method, path, opts = {}) => callJson(env, method, path, { key: AGENT_KEY, ...opts });
+  const phone = (method, path, opts = {}) => callJson(env, method, path, { key: DEVICE_KEY, ...opts });
+  const chat = (text) => agent("POST", "/agent/command", { body: { deviceId: "android-1", action: "chat", args: { text } } });
+
+  // auth: no key / wrong side keys are rejected on both chat paths
+  assert.equal((await callJson(env, "GET", "/agent/chat?deviceId=android-1")).status, 401);
+  assert.equal((await callJson(env, "GET", "/agent/chat?deviceId=android-1", { key: DEVICE_KEY })).status, 401);
+  assert.equal((await callJson(env, "GET", "/agent/chat?deviceId=android-1", { key: OWNER_KEY })).status, 401);
+  assert.equal((await callJson(env, "POST", "/phone/chat", { body: { deviceId: "android-1", text: "hi" } })).status, 401);
+  assert.equal((await callJson(env, "POST", "/phone/chat", { key: AGENT_KEY, body: { deviceId: "android-1", text: "hi" } })).status, 401);
+  assert.equal((await callJson(env, "POST", "/phone/chat", { key: OWNER_KEY, body: { deviceId: "android-1", text: "hi" } })).status, 401);
+  assert.equal((await agent("POST", "/agent/command", { body: { deviceId: "android-1", action: "chat", args: { text: "x" } }, key: DEVICE_KEY })).status, 401);
+
+  // empty history
+  let r = await agent("GET", "/agent/chat?deviceId=android-1");
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json.messages, []);
+  assert.equal(r.json.next, null);
+
+  // validation of chat args
+  assert.equal((await chat("")).status, 400);
+  assert.equal((await chat("   ")).status, 400);
+  assert.equal((await chat("x".repeat(1001))).status, 400);
+  assert.equal((await agent("POST", "/agent/command", { body: { deviceId: "android-1", action: "chat", args: { text: "hi", from: "owner" } } })).status, 400);
+  assert.equal((await phone("POST", "/phone/chat", { body: { deviceId: "android-1", text: "" } })).status, 400);
+  assert.equal((await phone("POST", "/phone/chat", { body: { deviceId: "bad id!", text: "hi" } })).status, 400);
+  assert.equal((await phone("POST", "/phone/chat", { body: { deviceId: "android-1", text: "x".repeat(1001) } })).status, 400);
+
+  // agent sends chat -> stored as a message from "agent" and queued for the phone
+  r = await chat("Hello Joseph");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.status, "queued");
+  const poll = await phone("GET", "/phone/poll?deviceId=android-1");
+  const cmd = poll.json.commands.find((c) => c.action === "chat");
+  assert.equal(cmd.args.text, "Hello Joseph");
+  assert.equal(cmd.args.from, "agent");
+
+  // read back from the agent side
+  r = await agent("GET", "/agent/chat?deviceId=android-1");
+  assert.equal(r.json.count, 1);
+  assert.equal(r.json.messages[0].from, "agent");
+  assert.equal(r.json.messages[0].text, "Hello Joseph");
+  assert.ok(r.json.messages[0].id && r.json.messages[0].ts > 0);
+  const first = r.json.messages[0];
+  assert.equal(r.json.next, first.id);
+
+  // phone replies with the device key -> stored as "owner"
+  await new Promise((res) => setTimeout(res, 5));
+  r = await phone("POST", "/phone/chat", { body: { deviceId: "android-1", text: "Hi Bogey, can you see me?" } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.message.from, "owner");
+  assert.equal(r.json.message.text, "Hi Bogey, can you see me?");
+  const reply = r.json.message;
+
+  // poll with since=<id>: only the newer message, next cursor moves to it
+  r = await agent("GET", "/agent/chat?deviceId=android-1&since=" + encodeURIComponent(first.id));
+  assert.equal(r.status, 200);
+  assert.equal(r.json.count, 1);
+  assert.equal(r.json.messages[0].id, reply.id);
+  assert.equal(r.json.next, reply.id);
+  assert.equal((await agent("GET", "/agent/chat?deviceId=android-1&since=" + encodeURIComponent(reply.id))).json.count, 0);
+
+  // since=<ISO time>: messages after that time
+  r = await agent("GET", "/agent/chat?deviceId=android-1&since=" + encodeURIComponent(new Date(first.ts - 1).toISOString()));
+  assert.equal(r.json.count, 2);
+  r = await agent("GET", "/agent/chat?deviceId=android-1&since=" + encodeURIComponent(new Date(first.ts).toISOString()));
+  assert.equal(r.json.count, 1);
+  assert.equal((await agent("GET", "/agent/chat?deviceId=android-1&since=not-a-time")).status, 400);
+
+  // other devices have their own separate history
+  assert.equal((await agent("GET", "/agent/chat?deviceId=android-2")).json.count, 0);
+  await agent("POST", "/agent/command", { body: { deviceId: "android-2", action: "chat", args: { text: "other device" } } });
+  assert.equal((await agent("GET", "/agent/chat?deviceId=android-2")).json.count, 1);
+  assert.equal((await agent("GET", "/agent/chat?deviceId=android-1")).json.count, 2);
+});
+
+test("chat: newest 50 without since and history cap at 200 (oldest dropped)", async () => {
+  const { env } = makeEnv();
+  const agent = (method, path, opts = {}) => callJson(env, method, path, { key: AGENT_KEY, ...opts });
+  const phone = (method, path, opts = {}) => callJson(env, method, path, { key: DEVICE_KEY, ...opts });
+
+  // 205 messages alternating agent and phone for android-1
+  for (let i = 0; i < 205; i++) {
+    if (i % 2 === 0) {
+      const r = await agent("POST", "/agent/command", { body: { deviceId: "android-1", action: "chat", args: { text: "m" + i } } });
+      assert.equal(r.status, 200);
+      // drain the queue so it does not fill up at 50
+      await phone("GET", "/phone/poll?deviceId=android-1");
+    } else {
+      const r = await phone("POST", "/phone/chat", { body: { deviceId: "android-1", text: "m" + i } });
+      assert.equal(r.status, 200);
+    }
+  }
+
+  // without since: the newest 50, oldest first, next cursor = newest
+  let r = await agent("GET", "/agent/chat?deviceId=android-1");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.total, 200);
+  assert.equal(r.json.count, 50);
+  assert.equal(r.json.messages[0].text, "m155");
+  assert.equal(r.json.messages[49].text, "m204");
+  assert.equal(r.json.next, r.json.messages[49].id);
+  for (let i = 1; i < 50; i++) assert.ok(r.json.messages[i].ts >= r.json.messages[i - 1].ts);
+
+  // cap: the 5 oldest (m0..m4) were dropped, m5 is the oldest kept
+  r = await agent("GET", "/agent/chat?deviceId=android-1&since=" + encodeURIComponent(new Date(0).toISOString()));
+  assert.equal(r.json.count, 200);
+  assert.equal(r.json.messages[0].text, "m5");
+  assert.equal(r.json.messages[199].text, "m204");
+  assert.ok(!r.json.messages.some((m) => ["m0", "m1", "m2", "m3", "m4"].includes(m.text)));
+});
+
+test("bubble action: optional settings validated, defaults empty, listed in validateCommand", async () => {
+  const { env } = makeEnv();
+  const send = (args) => callJson(env, "POST", "/agent/command", { key: AGENT_KEY, body: { deviceId: "android-1", action: "bubble", args } });
+
+  assert.deepEqual(validateCommand("bubble", undefined), { action: "bubble", args: {} });
+  assert.deepEqual(
+    validateCommand("bubble", { width: 300, height: 220, textSize: 18, opacity: 0.8, seconds: 20, position: "bottom", dark: true }),
+    { action: "bubble", args: { width: 300, height: 220, textSize: 18, opacity: 0.8, seconds: 20, position: "bottom", dark: true } }
+  );
+
+  assert.equal((await send({})).status, 200);
+  assert.equal((await send({ width: 300 })).status, 200);
+  assert.equal((await send({ textSize: 20, position: "top", dark: false })).status, 200);
+  assert.equal((await send({ dark: true, opacity: 0.3, seconds: 120, height: 700, width: 600, textSize: 32 })).status, 200);
+
+  assert.equal((await send({ width: 100 })).status, 400);
+  assert.equal((await send({ width: "300" })).status, 400);
+  assert.equal((await send({ height: 10 })).status, 400);
+  assert.equal((await send({ textSize: 5 })).status, 400);
+  assert.equal((await send({ textSize: 40 })).status, 400);
+  assert.equal((await send({ opacity: 0.1 })).status, 400);
+  assert.equal((await send({ opacity: 1.5 })).status, 400);
+  assert.equal((await send({ seconds: 1 })).status, 400);
+  assert.equal((await send({ seconds: 500 })).status, 400);
+  assert.equal((await send({ position: "left" })).status, 400);
+  assert.equal((await send({ dark: "yes" })).status, 400);
+
+  // it is queued like other commands and the phone can take it
+  const poll = await callJson(env, "GET", "/phone/poll?deviceId=android-1", { key: DEVICE_KEY });
+  assert.ok(poll.json.commands.some((c) => c.action === "bubble"), "bubble command reaches the phone");
+  assert.ok(!poll.json.commands.some((c) => c.action === "chat" && c.args.text === "nope"));
+});

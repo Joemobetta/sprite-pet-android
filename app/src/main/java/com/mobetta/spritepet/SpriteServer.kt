@@ -38,6 +38,8 @@ class SpriteServer(private val port: Int, private val apiKey: String, private va
         fun size(dp: Double): JSONObject
         fun setVisible(show: Boolean): JSONObject
         fun installPack(jsonText: String, sheetBytes: ByteArray, source: String): JSONObject
+        fun chat(text: String, from: String): JSONObject
+        fun bubble(body: JSONObject): JSONObject
     }
 
     private val running = AtomicBoolean(false)
@@ -232,6 +234,21 @@ class SpriteServer(private val port: Int, private val apiKey: String, private va
             "/pack" -> {
                 requireMethod(method, "POST", path)
                 handlePack(parseJson(body))
+            }
+            "/chat" -> {
+                requireMethod(method, "POST", path)
+                val json = parseJson(body)
+                val text = json.opt("text")
+                if (text !is String) throw ApiException(400, "field 'text' is required and must be a string")
+                val from = json.opt("from")
+                if (from != null && from != "agent" && from != "owner") {
+                    throw ApiException(400, "field 'from' must be agent or owner")
+                }
+                api.chat(text, (from as? String) ?: "agent")
+            }
+            "/bubble" -> {
+                requireMethod(method, "POST", path)
+                api.bubble(parseJson(body))
             }
             else -> throw ApiException(404, "not found", JSONObject().put("path", path))
         }

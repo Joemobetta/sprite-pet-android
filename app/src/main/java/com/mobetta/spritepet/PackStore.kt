@@ -3,6 +3,7 @@ package com.mobetta.spritepet
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -38,6 +39,13 @@ object PackStore {
     const val KEY_EAR_SECONDS = "ear_seconds"
     const val KEY_EYE_INTERVAL_MS = "eye_interval_ms"
     const val KEY_JPEG_QUALITY = "jpeg_quality"
+    const val KEY_BUBBLE_WIDTH = "bubble_width_dp"
+    const val KEY_BUBBLE_HEIGHT = "bubble_height_dp"
+    const val KEY_BUBBLE_TEXT = "bubble_text_sp"
+    const val KEY_BUBBLE_OPACITY = "bubble_opacity"
+    const val KEY_BUBBLE_SECONDS_CHAT = "chat_bubble_seconds"
+    const val KEY_BUBBLE_POSITION = "bubble_position"
+    const val KEY_BUBBLE_DARK = "bubble_dark"
 
     const val AUDIO_MODE_DEVICE = "device"
     const val AUDIO_MODE_MIC = "mic"
@@ -101,6 +109,44 @@ object PackStore {
     fun audioMode(ctx: Context): String {
         val m = prefs(ctx).getString(KEY_AUDIO_MODE, AUDIO_MODE_DEVICE)
         return if (m == AUDIO_MODE_MIC) AUDIO_MODE_MIC else AUDIO_MODE_DEVICE
+    }
+
+    // ---- chat bubble settings (v1.4.0) ------------------------------------
+
+    fun bubbleWidthDp(ctx: Context): Float = prefs(ctx).getFloat(KEY_BUBBLE_WIDTH, 220f).coerceIn(120f, 600f)
+    fun bubbleHeightDp(ctx: Context): Float = prefs(ctx).getFloat(KEY_BUBBLE_HEIGHT, 160f).coerceIn(60f, 700f)
+    fun bubbleTextSp(ctx: Context): Float = prefs(ctx).getFloat(KEY_BUBBLE_TEXT, 16f).coerceIn(11f, 32f)
+    fun bubbleOpacity(ctx: Context): Float = prefs(ctx).getFloat(KEY_BUBBLE_OPACITY, 0.95f).coerceIn(0.3f, 1f)
+    fun bubbleSeconds(ctx: Context): Float = prefs(ctx).getFloat(KEY_BUBBLE_SECONDS_CHAT, 12f).coerceIn(2f, 120f)
+    fun bubblePosition(ctx: Context): String =
+        if (prefs(ctx).getString(KEY_BUBBLE_POSITION, "top") == "bottom") "bottom" else "top"
+    fun bubbleDark(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_BUBBLE_DARK, false)
+
+    fun bubbleSettings(ctx: Context): JSONObject = JSONObject()
+        .put("width", bubbleWidthDp(ctx).toDouble())
+        .put("height", bubbleHeightDp(ctx).toDouble())
+        .put("textSize", bubbleTextSp(ctx).toDouble())
+        .put("opacity", bubbleOpacity(ctx).toDouble())
+        .put("seconds", bubbleSeconds(ctx).toDouble())
+        .put("position", bubblePosition(ctx))
+        .put("dark", bubbleDark(ctx))
+
+    /** Apply optional fields from the "bubble" command; wrong types are ignored, numbers are clamped. */
+    fun applyBubble(ctx: Context, args: JSONObject): JSONObject {
+        val e = prefs(ctx).edit()
+        if (args.has("width") && !args.isNull("width")) e.putFloat(KEY_BUBBLE_WIDTH, args.optDouble("width", bubbleWidthDp(ctx).toDouble()).toFloat().coerceIn(120f, 600f))
+        if (args.has("height") && !args.isNull("height")) e.putFloat(KEY_BUBBLE_HEIGHT, args.optDouble("height", bubbleHeightDp(ctx).toDouble()).toFloat().coerceIn(60f, 700f))
+        if (args.has("textSize") && !args.isNull("textSize")) e.putFloat(KEY_BUBBLE_TEXT, args.optDouble("textSize", bubbleTextSp(ctx).toDouble()).toFloat().coerceIn(11f, 32f))
+        if (args.has("opacity") && !args.isNull("opacity")) e.putFloat(KEY_BUBBLE_OPACITY, args.optDouble("opacity", bubbleOpacity(ctx).toDouble()).toFloat().coerceIn(0.3f, 1f))
+        if (args.has("seconds") && !args.isNull("seconds")) e.putFloat(KEY_BUBBLE_SECONDS_CHAT, args.optDouble("seconds", bubbleSeconds(ctx).toDouble()).toFloat().coerceIn(2f, 120f))
+        val pos = args.optString("position", "")
+        if (pos == "top" || pos == "bottom") e.putString(KEY_BUBBLE_POSITION, pos)
+        if (args.has("dark") && !args.isNull("dark")) {
+            val d = args.opt("dark")
+            if (d is Boolean) e.putBoolean(KEY_BUBBLE_DARK, d)
+        }
+        e.apply()
+        return bubbleSettings(ctx)
     }
 
     fun packDir(ctx: Context, id: String): File = File(packsDir(ctx), id)

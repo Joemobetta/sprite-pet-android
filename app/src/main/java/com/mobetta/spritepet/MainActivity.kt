@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchEar: SwitchCompat
     private lateinit var switchCam: SwitchCompat
     private lateinit var tvSenses: TextView
+    private lateinit var tvSenseMsg: TextView
     private lateinit var tvAgentsStatus: TextView
     private lateinit var btnAgentsRefresh: Button
     private lateinit var agentsList: LinearLayout
@@ -105,7 +106,12 @@ class MainActivity : AppCompatActivity() {
         if (res.resultCode == Activity.RESULT_OK && res.data != null && kind != null && svc != null) {
             svc.enableSense(kind, res.resultCode, res.data)
         } else {
-            toast("Screen capture was not allowed; the toggle stays off")
+            val m = when (kind) {
+                "eye" -> "Eye needs screen permission"
+                "ear" -> "Ear needs screen permission"
+                else -> "Screen permission was not given"
+            }
+            senseFail(m)
         }
         refreshSenseUi()
     }
@@ -114,7 +120,7 @@ class MainActivity : AppCompatActivity() {
         val kind = pendingSense
         if (!granted) {
             pendingSense = null
-            toast("Microphone permission is needed for the ear")
+            senseFail("Ear needs mic permission")
             refreshSenseUi()
             return@registerForActivityResult
         }
@@ -127,7 +133,7 @@ class MainActivity : AppCompatActivity() {
         if (granted && kind == "camera") {
             SpriteService.instance?.enableSense("camera")
         } else if (!granted) {
-            toast("Camera permission is needed for the camera sense")
+            senseFail("Camera needs camera permission")
         }
         refreshSenseUi()
     }
@@ -160,6 +166,7 @@ class MainActivity : AppCompatActivity() {
         switchEar = findViewById(R.id.switchEar)
         switchCam = findViewById(R.id.switchCam)
         tvSenses = findViewById(R.id.tvSenses)
+        tvSenseMsg = findViewById(R.id.tvSenseMsg)
         tvAgentsStatus = findViewById(R.id.tvAgentsStatus)
         btnAgentsRefresh = findViewById(R.id.btnAgentsRefresh)
         agentsList = findViewById(R.id.agentsList)
@@ -384,7 +391,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (Build.VERSION.SDK_INT < 29) {
             pendingSense = null
-            toast("Device sound needs Android 10 or newer; use Phone mic instead")
+            senseFail("Device sound needs Android 10 or newer; use Phone mic instead")
             refreshSenseUi()
             return
         }
@@ -398,7 +405,7 @@ class MainActivity : AppCompatActivity() {
             screenCap.launch(mgr.createScreenCaptureIntent())
         } catch (e: Exception) {
             pendingSense = null
-            toast("Screen capture is not available on this phone")
+            senseFail("Eye needs screen permission")
             refreshSenseUi()
         }
     }
@@ -406,6 +413,13 @@ class MainActivity : AppCompatActivity() {
     private fun refreshSenseUi() {
         updateUi()
         seekSize.postDelayed({ updateUi() }, 500)
+    }
+
+    /** Plain, persistent sense message under the Senses heading (no scrolling toast). */
+    private fun senseFail(msg: String) {
+        tvSenseMsg.text = msg
+        tvSenseMsg.visibility = TextView.VISIBLE
+        SpriteService.instance?.showNotice(msg)
     }
 
     override fun onResume() {
@@ -564,6 +578,14 @@ class MainActivity : AppCompatActivity() {
             !running -> "Senses: off (senses work while the overlay runs)"
             eyeOn || earOn || camOn -> "Senses: ${svc?.sensesSummary() ?: "off"}"
             else -> "Senses: off"
+        }
+        val notice = if (running) (svc?.lastSenseNotice() ?: "") else ""
+        if (notice.isNotEmpty()) {
+            if (tvSenseMsg.text.toString() != notice) tvSenseMsg.text = notice
+            tvSenseMsg.visibility = TextView.VISIBLE
+        } else if (tvSenseMsg.visibility == TextView.VISIBLE) {
+            tvSenseMsg.text = ""
+            tvSenseMsg.visibility = TextView.GONE
         }
 
         val key = PackStore.apiKey(this)

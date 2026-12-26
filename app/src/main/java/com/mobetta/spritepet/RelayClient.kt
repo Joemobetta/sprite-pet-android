@@ -111,6 +111,8 @@ class RelayClient(
                     val p = PackDownloader.fetch(args)
                     api.installPack(p.jsonText, p.sheetBytes, p.source)
                 }
+                "chat" -> api.chat(args.optString("text", ""), args.optString("from", "agent"))
+                "bubble" -> api.bubble(args)
                 "look" -> withMedia("screen", senses?.screenFrame() ?: throw ApiException(503, "senses are not ready"))
                 "camera" -> withMedia("camera", senses?.cameraFrame() ?: throw ApiException(503, "senses are not ready"))
                 "listen" -> {
@@ -153,6 +155,15 @@ class RelayClient(
             throw ApiException(400, reply.optString("error", "relay rejected the media"))
         }
         return reply
+    }
+
+    /** POST /phone/chat: store an owner reply on the relay so the agent can read it. */
+    fun postChat(text: String) {
+        val body = JSONObject().put("deviceId", deviceId).put("text", text)
+        val reply = request("POST", "/phone/chat", body) ?: throw ApiException(502, "empty reply from relay")
+        if (!reply.optBoolean("ok", false)) {
+            throw ApiException(400, reply.optString("error", "relay rejected the chat reply"))
+        }
     }
 
     private fun sendResult(id: String, ok: Boolean, result: JSONObject?, error: String?) {

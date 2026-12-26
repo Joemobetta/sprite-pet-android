@@ -4,10 +4,10 @@
 // /phone/* : device key (env.DEVICE_KEY); can list and toggle agents, not create or delete.
 // Bindings: RELAY (DO), AGENT_KEY, DEVICE_KEY, PAGE_HTML. Single quotes and no backslashes.
 
-const A = ['ping', 'state', 'anim', 'say', 'move', 'size', 'show', 'hide', 'pack', 'look', 'listen', 'camera'];
+const A = ['ping', 'state', 'anim', 'say', 'move', 'size', 'show', 'hide', 'pack', 'look', 'listen', 'camera', 'chat', 'bubble'];
 const MEDIA = { screen: [400000, 'image/jpeg'], camera: [600000, 'image/jpeg'], audio: [200000, 'audio/mp4'] };
-const OPS = { '/agent/state': ['GET', 's'], '/agent/latest': ['GET', 'l'], '/agent/commands': ['GET', 'g'] };
-const POPS = { '/phone/result': 'r', '/phone/state': 't', '/phone/media': 'm' };
+const OPS = { '/agent/state': ['GET', 's'], '/agent/latest': ['GET', 'l'], '/agent/commands': ['GET', 'g'], '/agent/chat': ['GET', 'gc'] };
+const POPS = { '/phone/result': 'r', '/phone/state': 't', '/phone/media': 'm', '/phone/chat': 'pc' };
 const J = (s, b) => new Response(JSON.stringify(b), { status: s, headers: { 'content-type': 'application/json' } });
 const E = (s, e) => J(s, { ok: false, error: e });
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -20,6 +20,8 @@ const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const hx = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
 const sha = async (s) => hx(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
 const DKEY = 'device key can only list and toggle agents';
+// bubble settings ranges: width/height (dp), textSize (sp), opacity, seconds
+const BUB = [['width', 120, 600], ['height', 60, 700], ['textSize', 11, 32], ['opacity', 0.3, 1], ['seconds', 2, 120]];
 const ag = (r) => ({ id: r.id, name: r.name, enabled: r.enabled, createdAt: r.createdAt, lastUsedAt: r.lastUsedAt || null });
 
 function parseJson(t) {
@@ -67,6 +69,26 @@ export function validateCommand(action, args) {
   } else if (a === 'listen' && s.seconds != null) {
     if (!isNum(s.seconds) || s.seconds < 2 || s.seconds > 15) return { error: 'seconds 2-15' };
     o.seconds = s.seconds;
+  } else if (a === 'chat') {
+    const t = str(s.text);
+    if (!t || t.length > 1000) return { error: 'need args.text (1-1000 chars)' };
+    if (s.from != null && s.from !== 'agent') return { error: 'from must be agent' };
+    o.text = t;
+    o.from = 'agent';
+  } else if (a === 'bubble') {
+    for (const [k, lo, hi] of BUB) {
+      if (s[k] == null) continue;
+      if (!isNum(s[k]) || s[k] < lo || s[k] > hi) return { error: k + ' ' + lo + '-' + hi };
+      o[k] = s[k];
+    }
+    if (s.position != null) {
+      if (s.position !== 'top' && s.position !== 'bottom') return { error: 'position top or bottom' };
+      o.position = s.position;
+    }
+    if (s.dark != null) {
+      if (typeof s.dark !== 'boolean') return { error: 'dark true or false' };
+      o.dark = s.dark;
+    }
   }
   return { action: a, args: o };
 }
@@ -138,7 +160,47 @@ export class SpritePetRoom {
     const id = crypto.randomUUID();
     q.push({ id, action: v.action, args: v.args, createdAt: now });
     await this.$.put({ [qk]: q, ['cmd:' + id]: { id, deviceId: b.deviceId, action: v.action, args: v.args, status: 'queued', createdAt: now } });
-    return J(200, { ok: true, id, status: 'queued' });
+    // chat is also kept in the per-device chat history (history is stored when the agent sends it)
+    const msg = v.action === 'chat' ? await this.addChat(b.deviceId, 'agent', v.args.text) : null;
+    return J(200, { ok: true, id, status: 'queued', ...(msg ? { chat: msg } : {}) });
+  }
+
+  // ---- chat history per device: 200 messages max, oldest dropped ----
+
+  async addChat(d, from, text) {
+    const k = 'chat:' + d, list = (await this.$.get(k)) || [], now = Date.now();
+    const m = { id: crypto.randomUUID(), from, text, ts: now, at: new Date(now).toISOString() };
+    list.push(m);
+    while (list.length > 200) list.shift();
+    await this.$.put({ [k]: list });
+    return m;
+  }
+
+  // POST /phone/chat: the owner replies from the phone (device key)
+  async pc(b) {
+    if (!isId(b.deviceId)) return E(400, 'bad deviceId');
+    const t = str(b.text);
+    if (!t || t.length > 1000) return E(400, 'need text (1-1000 chars)');
+    const m = await this.addChat(b.deviceId, 'owner', t);
+    return J(200, { ok: true, deviceId: b.deviceId, message: m });
+  }
+
+  // GET /agent/chat?deviceId=&since= (agent key): newest 50 without since, else messages after the cursor
+  async gc(b) {
+    const d = b.deviceId, list = (await this.$.get('chat:' + d)) || [], since = b.since || '';
+    let out;
+    if (!since) {
+      out = list.slice(-50);
+    } else {
+      const i = list.findIndex((m) => m.id === since);
+      if (i >= 0) out = list.slice(i + 1);
+      else {
+        const t = /^\d+$/.test(since) ? parseInt(since, 10) : Date.parse(since);
+        if (isNaN(t)) return E(400, 'bad since: need a message id or an ISO time');
+        out = list.filter((m) => m.ts > t);
+      }
+    }
+    return J(200, { ok: true, deviceId: d, count: out.length, total: list.length, messages: out, next: out.length ? out[out.length - 1].id : (since || null) });
   }
 
   async p(b) {
@@ -270,7 +332,7 @@ export default {
         const r = OPS[p];
         if (!r) return E(404, 'not found');
         if (m !== r[0]) return no();
-        return await rpc({ k, op: r[1], deviceId: qp('deviceId'), id: qp('id'), limit: qp('limit'), type: qp('type') });
+        return await rpc({ k, op: r[1], deviceId: qp('deviceId'), id: qp('id'), limit: qp('limit'), type: qp('type'), since: qp('since') });
       }
       if (!env.DEVICE_KEY) return E(500, 'no DEVICE_KEY');
       if (k !== env.DEVICE_KEY) return E(401, 'unauthorized');

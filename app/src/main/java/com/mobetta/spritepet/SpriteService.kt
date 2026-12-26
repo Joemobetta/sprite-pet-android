@@ -43,7 +43,7 @@ class SpriteService : Service(), PetView.Listener {
 
     companion object {
         const val PORT = 8790
-        const val VERSION = "1.3.0"
+        const val VERSION = "1.4.0"
         const val ACTION_START = "com.mobetta.spritepet.action.START"
         const val ACTION_STOP = "com.mobetta.spritepet.action.STOP"
         private const val TAG = "SpritePetService"
@@ -104,6 +104,12 @@ class SpriteService : Service(), PetView.Listener {
     private var bubbleText = ""
     private var bubbleUntil = 0L
 
+    // Chat (main thread only) and the plain sense notice shown on screen.
+    private val chat = ArrayList<ChatMsg>()
+    private var chatPanel: ChatPanel? = null
+    @Volatile
+    private var senseNotice = ""
+
     // ---- lifecycle ---------------------------------------------------------
 
     override fun onCreate() {
@@ -120,9 +126,13 @@ class SpriteService : Service(), PetView.Listener {
             .apply()
         senses = SenseManager(this) {
             handler.post {
+                applyForegroundTypes()
                 updatePetSenses()
                 updateNotification()
             }
+        }
+        senses.onNotice = { msg ->
+            handler.post { showNotice(msg) }
         }
         senses.onMedia = { type, mime, ts, bytes ->
             val r = relay
@@ -140,6 +150,7 @@ class SpriteService : Service(), PetView.Listener {
             Log.w(TAG, "could not load active pack", e)
             null
         }
+        chat.addAll(ChatStore.load(this))
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -192,6 +203,7 @@ class SpriteService : Service(), PetView.Listener {
 
     override fun onDestroy() {
         destroyed = true
+        closeChatPanel()
         handler.removeCallbacksAndMessages(null)
         try {
             senses.shutdown()
@@ -231,6 +243,7 @@ class SpriteService : Service(), PetView.Listener {
         v.listener = this
         v.setPack(p)
         v.setSenseState(senses.eyeOn, senses.earOn, senses.camOn)
+        applyBubbleStyleToView(v)
         sizeDp = PackStore.activeSizeDp(this)
         v.setSizeDp(sizeDp)
         view = v
@@ -303,10 +316,11 @@ class SpriteService : Service(), PetView.Listener {
         val b = screenBounds()
         val sw = v.spriteWidthPx
         val sh = v.spriteHeightPx
-        val minX = v.padPx
-        val maxX = b.width() - v.padPx - sw
-        val minY = v.bubbleSlotPx
-        val maxY = b.height() - sh
+        val ox = v.offsetPx
+        val minX = ox
+        val maxX = b.width() - ox - sw
+        val minY = v.topSlotPx
+        val maxY = b.height() - v.bottomSlotPx - sh
         x = if (maxX < minX) (b.width() - sw) / 2f else x.coerceIn(minX, maxX)
         y = if (maxY < minY) maxY.coerceAtLeast(0f) else y.coerceIn(minY, maxY)
     }
@@ -316,8 +330,8 @@ class SpriteService : Service(), PetView.Listener {
         val l = lp ?: return
         l.width = v.windowWidthPx()
         l.height = v.windowHeightPx()
-        l.x = (x - v.padPx).roundToInt()
-        l.y = (y - v.bubbleSlotPx).roundToInt()
+        l.x = (x - v.offsetPx).roundToInt()
+        l.y = (y - v.topSlotPx).roundToInt()
         if (windowAdded) {
             try {
                 wm.updateViewLayout(v, l)
@@ -369,6 +383,7 @@ class SpriteService : Service(), PetView.Listener {
                 bubbleText = ""
                 bubbleUntil = 0L
                 view?.setBubble(null)
+                refreshBubbleLayout()
             }
             if (stateReady && visible && windowAdded && !dragging && !reacting && manualAnim == null) {
                 tickWander(now, dt)
@@ -392,8 +407,8 @@ class SpriteService : Service(), PetView.Listener {
         }
         if (wandering == "walk" && dt > 0f) {
             val b = screenBounds()
-            val minX = v.padPx
-            val maxX = b.width() - v.padPx - v.spriteWidthPx
+            val minX = v.offsetPx
+            val maxX = b.width() - v.offsetPx - v.spriteWidthPx
             val step = WANDER_SPEED_DP_S * resources.displayMetrics.density * dt * wanderDir
             var nx = x + step
             if (nx <= minX) {
@@ -452,6 +467,11 @@ class SpriteService : Service(), PetView.Listener {
         if (senseOn(kind)) disableSense(kind) else askSenseFromOverlay(kind)
     }
 
+    override fun onBubbleTap() {
+        if (destroyed || !stateReady) return
+        openChatPanel()
+    }
+
     override fun onPetOneShotEnd() {
         reacting = false
         manualAnim = null
@@ -491,6 +511,45 @@ class SpriteService : Service(), PetView.Listener {
             handler.post { enableSense(kind, resultCode, data) }
             return
         }
+        // Plain on-screen checks first: no foreground type is raised when the
+        // permission or the unlock state already rules the sense out.
+        val fallback = when (kind) {
+            "eye" -> "Eye needs screen permission"
+            "ear" -> "Ear needs mic permission"
+            "camera" -> "Camera can only start from the app screen"
+            else -> return
+        }
+        if (kind == "camera" && !senses.hasCamPermission()) {
+            failSense("Camera needs camera permission")
+            return
+        }
+        if (kind == "ear" && !senses.hasMicPermission()) {
+            failSense("Ear needs mic permission")
+            return
+        }
+        if (kind == "camera") {
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+            if (km.isDeviceLocked) {
+                failSense("Camera can only start while the phone is unlocked")
+                return
+            }
+        }
+        // Android 14+: raise the foreground service types BEFORE MediaProjection /
+        // microphone / camera are touched, otherwise the system throws
+        // "Media projections require a foreground service of type ...".
+        val force = when (kind) {
+            "eye" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            "ear" -> {
+                var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (PackStore.audioMode(this) == "device") t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                t
+            }
+            else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (Build.VERSION.SDK_INT >= 29 && !applyForegroundTypes(force)) {
+            failSense(fallback)
+            return
+        }
         try {
             when (kind) {
                 "eye" -> senses.setEye(true, resultCode, data)
@@ -499,9 +558,12 @@ class SpriteService : Service(), PetView.Listener {
                 else -> return
             }
         } catch (e: Exception) {
-            Toast.makeText(this, e.message ?: "Could not turn the sense on", Toast.LENGTH_LONG).show()
+            // Roll the foreground types back to what is really on.
+            applyForegroundTypes()
+            failSense(e.message ?: fallback)
             return
         }
+        senseNotice = ""
         afterSenseChange()
     }
 
@@ -516,7 +578,33 @@ class SpriteService : Service(), PetView.Listener {
             "ear" -> senses.setEar(false)
             "camera" -> senses.setCam(false)
         }
+        // Stop the projection while the mediaProjection type is still up, then
+        // drop the foreground type. Starting again needs a fresh consent.
+        if (kind == "eye" || kind == "ear") senses.stopProjectionIfUnused()
         afterSenseChange()
+    }
+
+    private fun failSense(msg: String) {
+        updatePetSenses()
+        updateNotification()
+        showNotice(msg)
+    }
+
+    /** Last plain error for the senses, shown in the app under the Senses heading until cleared. */
+    fun lastSenseNotice(): String = senseNotice
+
+    /** Show a plain message on screen: overlay bubble for 8 s and the app text line. */
+    fun showNotice(text: String) {
+        if (destroyed) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { showNotice(text) }
+            return
+        }
+        senseNotice = text
+        bubbleText = text
+        bubbleUntil = SystemClock.uptimeMillis() + 8000L
+        view?.setBubble(text, true)
+        refreshBubbleLayout()
     }
 
     private fun afterSenseChange() {
@@ -537,28 +625,50 @@ class SpriteService : Service(), PetView.Listener {
         return if (on.isEmpty()) "off" else on.joinToString(", ")
     }
 
-    /** Keep the foreground service types in step with the senses that are on (Android 10+). */
-    private fun applyForegroundTypes() {
-        if (!foregroundStarted) return
+    /**
+     * Keep the foreground service types in step with the senses that are on
+     * (Android 10+). [force] adds the type a sense is about to need, so it is
+     * already active when MediaProjection / microphone / camera are used.
+     * Returns false when startForeground rejected the types.
+     */
+    private fun applyForegroundTypes(force: Int = 0): Boolean {
+        if (!foregroundStarted) return true
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                if (senses.needsProjection()) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                if (senses.earOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                if (senses.camOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (senses.needsProjection() || (force and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) != 0) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (senses.earOn || (force and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (senses.camOn || (force and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 startForeground(NOTIF_ID, buildNotification(), t)
             } else if (Build.VERSION.SDK_INT >= 29) {
                 var t = 0
-                if (senses.needsProjection()) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (senses.needsProjection() || (force and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) != 0) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 if (Build.VERSION.SDK_INT >= 30) {
-                    if (senses.earOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    if (senses.camOn) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    if (senses.earOn || (force and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    if (senses.camOn || (force and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 }
                 if (t != 0) startForeground(NOTIF_ID, buildNotification(), t)
             }
+            return true
         } catch (e: Exception) {
             Log.w(TAG, "could not update foreground types: ${e.message}")
+            return false
         }
+    }
+
+    private fun applyBubbleStyleToView(v: PetView) {
+        v.setBubbleStyle(
+            PackStore.bubbleWidthDp(this), PackStore.bubbleHeightDp(this),
+            PackStore.bubbleTextSp(this), PackStore.bubbleOpacity(this),
+            PackStore.bubblePosition(this), PackStore.bubbleDark(this)
+        )
+    }
+
+    /** Re-fit the overlay window after the bubble text or bubble style changed. */
+    private fun refreshBubbleLayout() {
+        if (!stateReady) return
+        clampPos()
+        pushLayout()
     }
 
     // ---- calls from the app UI (main thread) -------------------------------
@@ -737,6 +847,10 @@ class SpriteService : Service(), PetView.Listener {
 
         override fun installPack(jsonText: String, sheetBytes: ByteArray, source: String): JSONObject =
             onMain { doInstallPack(jsonText, sheetBytes, source) }
+
+        override fun chat(text: String, from: String): JSONObject = onMain { doChat(text, from) }
+
+        override fun bubble(body: JSONObject): JSONObject = onMain { doBubble(body) }
     }
 
     private fun buildState(): JSONObject {
@@ -760,6 +874,9 @@ class SpriteService : Service(), PetView.Listener {
             .put("visible", visible)
             .put("bubble", bubble)
             .put("bubbleRemainingMs", if (bubble.isEmpty()) 0 else (bubbleUntil - now).coerceAtLeast(0))
+            .put("bubbleSettings", PackStore.bubbleSettings(this))
+            .put("chatMessages", chat.size)
+            .put("senseNotice", senseNotice)
             .put("screen", JSONObject().put("width", b.width()).put("height", b.height()))
             .put("api", JSONObject().put("running", s?.isRunning == true).put("port", PORT))
             .put("senses", JSONObject()
@@ -809,6 +926,7 @@ class SpriteService : Service(), PetView.Listener {
         bubbleText = t
         bubbleUntil = SystemClock.uptimeMillis() + (clamped * 1000.0).toLong()
         view?.setBubble(t)
+        refreshBubbleLayout()
         return JSONObject().put("ok", true).put("text", t).put("seconds", round1(clamped.toFloat()))
     }
 
@@ -866,6 +984,98 @@ class SpriteService : Service(), PetView.Listener {
         }
         applyPack(p, resetSize = true)
         return JSONObject().put("ok", true).put("pack", p.summary()).put("source", source)
+    }
+
+    // ---- chat (v1.4.0) -----------------------------------------------------
+
+    private fun relayActive(): Boolean = PackStore.relayEnabled(this) && relay != null
+
+    /** Add one chat message to the local history (cap 200) and show agent messages in the bubble. */
+    private fun addChatMessage(from: String, text: String): ChatMsg {
+        val m = ChatMsg(java.util.UUID.randomUUID().toString(), from, text, System.currentTimeMillis())
+        chat.add(m)
+        while (chat.size > ChatStore.CAP) chat.removeAt(0)
+        ChatStore.save(this, chat)
+        if (from == "agent") {
+            val recent = chat.takeLast(3).joinToString("\n") { it.text }
+            val sec = PackStore.bubbleSeconds(this)
+            bubbleText = recent
+            bubbleUntil = SystemClock.uptimeMillis() + (sec * 1000f).toLong()
+            view?.setBubble(recent, true)
+            refreshBubbleLayout()
+        }
+        refreshChatPanel()
+        return m
+    }
+
+    private fun refreshChatPanel() {
+        val p = chatPanel ?: return
+        p.render(chat.takeLast(50), !relayActive())
+    }
+
+    private fun openChatPanel() {
+        if (destroyed) return
+        if (chatPanel != null) {
+            refreshChatPanel()
+            return
+        }
+        try {
+            val p = ChatPanel(
+                this,
+                onSend = { t -> sendChatFromPhone(t) },
+                onClose = { handler.post { closeChatPanel() } }
+            )
+            p.render(chat.takeLast(50), !relayActive())
+            p.show()
+            chatPanel = p
+        } catch (e: Exception) {
+            Log.w(TAG, "chat panel could not open: ${e.message}")
+            showNotice("Chat panel could not open")
+        }
+    }
+
+    private fun closeChatPanel() {
+        val p = chatPanel ?: return
+        chatPanel = null
+        try {
+            p.destroy()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendChatFromPhone(raw: String) {
+        val t = raw.trim().take(1000)
+        if (t.isEmpty()) return
+        addChatMessage("owner", t)
+        val r = relay
+        if (r != null && PackStore.relayEnabled(this)) {
+            Thread {
+                try {
+                    r.postChat(t)
+                } catch (e: Exception) {
+                    Log.w(TAG, "chat reply did not reach the relay: ${e.message}")
+                }
+            }.start()
+        }
+    }
+
+    private fun doChat(text: String, from: String): JSONObject {
+        val t = text.trim()
+        if (t.isEmpty()) throw ApiException(400, "field 'text' is required and must not be empty")
+        if (t.length > 1000) throw ApiException(400, "'text' is too long (max 1000 characters)")
+        val f = if (from == "owner") "owner" else "agent"
+        val m = addChatMessage(f, t)
+        return JSONObject().put("ok", true).put(
+            "message",
+            JSONObject().put("id", m.id).put("from", m.from).put("text", m.text).put("ts", m.ts)
+        )
+    }
+
+    private fun doBubble(args: JSONObject): JSONObject {
+        val s = PackStore.applyBubble(this, args)
+        view?.let { applyBubbleStyleToView(it) }
+        refreshBubbleLayout()
+        return JSONObject().put("ok", true).put("bubble", s)
     }
 
     // ---- notification ------------------------------------------------------

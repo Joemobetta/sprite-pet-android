@@ -75,6 +75,9 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
     /** Called for periodic frames (eye every N ms, camera every 1 s) while a sense is on. */
     @Volatile var onMedia: ((type: String, mime: String, ts: Long, bytes: ByteArray) -> Unit)? = null
 
+    /** Called with a plain message when a running sense stops on its own (camera busy, permission gone). */
+    @Volatile var onNotice: ((String) -> Unit)? = null
+
     private val main = Handler(Looper.getMainLooper())
     private val prefs get() = PackStore.prefs(ctx)
     @Volatile private var closed = false
@@ -84,15 +87,22 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
     private val projLock = Any()
     private var projection: MediaProjection? = null
 
-    private fun ensureProjection(resultCode: Int, data: Intent?): MediaProjection {
+    private fun ensureProjection(label: String, resultCode: Int, data: Intent?): MediaProjection {
         synchronized(projLock) {
             projection?.let { return it }
             if (resultCode != Activity.RESULT_OK || data == null) {
-                throw ApiException(403, "screen capture consent was not given")
+                throw ApiException(403, "$label needs screen permission")
             }
             val mgr = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val p = mgr.getMediaProjection(resultCode, data)
-                ?: throw ApiException(503, "screen capture could not start")
+            // A consent token works once: if it was already used (or the foreground
+            // service type was missing) getMediaProjection throws SecurityException.
+            val p = try {
+                mgr.getMediaProjection(resultCode, data)
+            } catch (e: SecurityException) {
+                throw ApiException(403, "$label needs screen permission (tap again and allow screen sharing)")
+            } catch (e: Exception) {
+                throw ApiException(403, "$label needs screen permission")
+            } ?: throw ApiException(503, "$label could not start screen capture")
             p.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     synchronized(projLock) { if (projection === p) projection = null }
@@ -105,6 +115,20 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
     }
 
     fun needsProjection(): Boolean = eyeOn || (earOn && PackStore.audioMode(ctx) == "device")
+
+    /** Stop the MediaProjection once neither the eye nor the device-sound ear needs it. */
+    fun stopProjectionIfUnused() {
+        synchronized(projLock) {
+            if (projection == null || needsProjection()) return
+            stopScreenCapture()
+            val p = projection
+            projection = null
+            try {
+                p?.stop()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     private fun onProjectionLost() {
         if (closed) return
@@ -129,7 +153,7 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
     fun setEye(on: Boolean, resultCode: Int = 0, data: Intent? = null) {
         if (closed) return
         if (on) {
-            ensureProjection(resultCode, data)
+            ensureProjection("Eye", resultCode, data)
             startScreenCapture()
             eyeOn = true
             prefs.edit().putBoolean(PackStore.KEY_EYE_ON, true).apply()
@@ -145,7 +169,8 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
     fun setEar(on: Boolean, resultCode: Int = 0, data: Intent? = null) {
         if (closed) return
         if (on) {
-            if (PackStore.audioMode(ctx) == "device") ensureProjection(resultCode, data)
+            if (!hasMicPermission()) throw ApiException(403, "Ear needs mic permission")
+            if (PackStore.audioMode(ctx) == "device") ensureProjection("Ear", resultCode, data)
             earOn = true
             prefs.edit().putBoolean(PackStore.KEY_EAR_ON, true).apply()
         } else {
@@ -156,6 +181,11 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
 
     fun setCam(on: Boolean) {
         if (closed) return
+        if (on) {
+            if (!hasCamPermission()) throw ApiException(403, "Camera needs camera permission")
+            val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+            if (km.isDeviceLocked) throw ApiException(409, "Camera can only start while the phone is unlocked")
+        }
         camOn = on
         prefs.edit().putBoolean(PackStore.KEY_CAM_ON, on).apply()
         if (on) startCamTicker()
@@ -216,7 +246,7 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
                 r.close()
             } catch (_: Exception) {
             }
-            throw ApiException(503, "screen capture could not start: ${e.message}")
+            throw ApiException(503, "Screen capture could not start")
         }
     }
 
@@ -360,7 +390,7 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
 
     private val camLock = Any()
 
-    private fun hasMicPermission(): Boolean =
+    fun hasMicPermission(): Boolean =
         ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     /**
@@ -368,24 +398,24 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
      * Mode "device" captures device output (Android 10+); mode "mic" records the room.
      */
     fun listen(seconds: Int): Frame {
-        if (!earOn) throw ApiException(409, "ear is off")
-        if (!hasMicPermission()) throw ApiException(403, "microphone permission is missing")
+        if (!earOn) throw ApiException(409, "Ear is off")
+        if (!hasMicPermission()) throw ApiException(403, "Ear needs mic permission")
         val secs = seconds.coerceIn(2, 15)
         val mode = PackStore.audioMode(ctx)
         val playback = mode == "device"
         if (playback && Build.VERSION.SDK_INT < 29) throw ApiException(409, "device sound needs Android 10 or newer")
-        val p = if (playback) projection ?: throw ApiException(409, "ear needs screen capture consent for device sound (turn ear off and on again)") else null
+        val p = if (playback) projection ?: throw ApiException(409, "Ear needs screen permission. Turn Ear off and on again.") else null
         val rate = if (playback) 44100 else 16000
         val pcm = try {
             recordPcm(secs, playback, p, rate)
         } catch (e: SecurityException) {
-            throw ApiException(403, "audio capture was not allowed: ${e.message}")
+            throw ApiException(403, "Ear could not record audio: this app may block audio capture. Try Phone mic as the ear source.")
         } catch (e: ApiException) {
             throw e
         } catch (e: Exception) {
-            throw ApiException(503, "could not record audio: ${e.message}")
+            throw ApiException(503, "Ear could not start recording; the microphone may be busy")
         }
-        if (pcm.isEmpty()) throw ApiException(503, "no audio was recorded")
+        if (pcm.isEmpty()) throw ApiException(503, "No audio was captured; this app may block audio capture. Try Phone mic as the ear source.")
         val m4a = try {
             encodeAac(pcm, rate, 24000)
         } catch (e: Exception) {
@@ -541,13 +571,13 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
         }
     }
 
-    private fun hasCamPermission(): Boolean =
+    fun hasCamPermission(): Boolean =
         ctx.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     /** One rear camera JPEG. Never faster than one frame per second. */
     fun cameraFrame(): Frame {
-        if (!camOn) throw ApiException(409, "camera is off")
-        if (!hasCamPermission()) throw ApiException(403, "camera permission is missing")
+        if (!camOn) throw ApiException(409, "Camera is off")
+        if (!hasCamPermission()) throw ApiException(403, "Camera needs camera permission")
         synchronized(camLock) {
             val now = SystemClock.elapsedRealtime()
             val wait = CAM_MIN_GAP_MS - (now - lastCamAt)
@@ -637,7 +667,7 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
                 }
 
                 override fun onError(cam: CameraDevice, error: Int) {
-                    err[0] = "camera error $error"
+                    err[0] = cameraErrorMessage(error)
                     try {
                         cam.close()
                     } catch (_: Exception) {
@@ -654,11 +684,16 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
             }, h)
             latch.await(7, TimeUnit.SECONDS)
         } catch (e: SecurityException) {
-            throw ApiException(403, "camera permission is missing")
+            throw ApiException(403, "Camera needs camera permission")
         } catch (e: ApiException) {
             throw e
         } catch (e: Exception) {
-            throw ApiException(503, "camera capture failed: ${e.message}")
+            val m = e.message ?: ""
+            throw ApiException(503, when {
+                m.contains("IN_USE") || m.contains("MAX_CAMERAS") -> "Camera is busy in another app"
+                m.contains("DISABLED") -> "Camera is turned off or blocked on this phone"
+                else -> "Camera could not start"
+            })
         } finally {
             try {
                 session?.close()
@@ -673,7 +708,7 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
             } catch (_: Exception) {
             }
         }
-        var bytes = result[0] ?: throw ApiException(503, "camera capture failed: ${err[0] ?: "timeout"}")
+        var bytes = result[0] ?: throw ApiException(503, err[0] ?: "Camera did not answer in time; it may be busy in another app")
         if (bytes.size > MAX_CAMERA) {
             val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
             if (bmp != null) {
@@ -687,6 +722,16 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
         return bytes
     }
 
+    private fun cameraErrorMessage(error: Int): String = when (error) {
+        1, 2 -> "Camera is busy in another app"
+        3 -> "Camera is turned off or blocked on this phone"
+        4 -> "Camera device failed; try again"
+        5 -> "Camera service is not available"
+        else -> "Camera could not start"
+    }
+
+    @Volatile private var lastCamNoticeAt = 0L
+
     private fun startCamTicker() {
         if (camTicker?.isAlive == true) return
         camTicker = Thread({
@@ -697,7 +742,19 @@ class SenseManager(private val ctx: Context, val onChanged: () -> Unit) {
                     onMedia?.invoke("camera", f.mime, f.ts, f.bytes)
                 } catch (e: Exception) {
                     Log.w(TAG, "camera tick: ${e.message}")
-                    if (e is ApiException && e.status == 403) break
+                    if (e is ApiException) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastCamNoticeAt > 10000L) {
+                            lastCamNoticeAt = now
+                            onNotice?.invoke(e.message ?: "Camera could not start")
+                        }
+                        if (e.status == 403) {
+                            camOn = false
+                            prefs.edit().putBoolean(PackStore.KEY_CAM_ON, false).apply()
+                            main.post { onChanged() }
+                            break
+                        }
+                    }
                 }
                 val wait = 1000L - (SystemClock.elapsedRealtime() - t0)
                 try {

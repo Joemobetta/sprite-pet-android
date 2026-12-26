@@ -1,6 +1,6 @@
 # Sprite Pet (Android)
 
-By Mobetta (Joegetta Mobetta LLC). Version 1.3.0.
+By Mobetta (Joegetta Mobetta LLC). Version 1.4.0.
 
 Sprite Pet puts an animated pixel-art sprite on top of all other apps. The sprite
 wanders a little, can be dragged with a finger, and reacts when you tap it. It
@@ -15,7 +15,7 @@ sprite from anywhere. The relay is **off by default**.
 
 - Package: `com.mobetta.spritepet`
 - Min Android: 8.0 (API 26). Target: Android 15 (API 35).
-- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.3.0, 3,322,328 bytes)
+- APK: [`dist/sprite-pet-debug.apk`](dist/sprite-pet-debug.apk) (debug signed, v1.4.0, 3,339,184 bytes, sha256 `0f2bfa95c62b3bf9230acc3564b14de7bbcf3512ef7886cfefbf0fe0f4463923`)
 - Phone download link: <https://sprite-pet-9ydjfp.freebuff.site/dist/sprite-pet-debug.apk>
 - Relay Worker: <https://sprite-pet-relay.joemobetta.com> (Cloudflare Worker + SQLite Durable Object)
   (simple download page: <https://sprite-pet-9ydjfp.freebuff.site/>)
@@ -539,12 +539,26 @@ All error replies are JSON: `{"ok":false,"error":"…"}` with a clear HTTP code
 | `POST /phone/agents/{id}/enabled` | device | `{enabled: true\|false}` | switches one agent on or off from the app. The device key cannot create or delete agents (403 / 404) |
 | `POST /phone/media` | device | `{deviceId, type, ts?, data}` (`type` = `screen`/`audio`/`camera`, `data` = base64) | keeps only the newest item of each type for that device; `413` with a clear error when over the cap (screen 400,000 B, camera 600,000 B, audio 200,000 B) |
 | `GET /agent/latest?deviceId=…&type=screen|audio|camera` | agent | — | newest item: `{ok, type, ts, mime, size, data}`; `404` when that type has no media yet |
+| `POST /agent/command` action `chat` | agent | `{deviceId, action:"chat", args:{text, from?:"agent"}}` (`text` 1–1000 chars, `from` must be `agent` if given) | queues the command **and** stores the message as `from:"agent"` in that device's chat history; reply includes `chat:{id, from, text, ts, at}` |
+| `GET /agent/chat?deviceId=…&since=…` | agent | `since` = a message `id` or an ISO time / epoch ms; leave it out for the newest 50 | `{ok, deviceId, count, total, messages:[{id, from, text, ts, at}], next}` (oldest first); `next` is the cursor to pass as `since` next time (last returned id, or `since`/`null` when nothing is new); a new id is matched first, else messages with `ts` after the parsed time; unreadable `since` → 400 |
+| `POST /phone/chat` | device | `{deviceId, text}` (1–1000 chars) | stores Joseph's reply as `from:"owner"` in that device's chat history; reply `{ok, deviceId, message:{…}}`; an agent or owner key is rejected with 401 |
+| `POST /agent/command` action `bubble` | agent | `{deviceId, action:"bubble", args:{width?, height?, textSize?, opacity?, seconds?, position?, dark?}}` | applies the given bubble settings on the phone; every field is optional. Ranges: `width` 120–600 dp, `height` 60–700 dp, `textSize` 11–32 sp, `opacity` 0.3–1, `seconds` 2–120, `position` `top` or `bottom`, `dark` true/false; bad values → 400. Current settings are listed as `bubbleSettings` in `/agent/state` and `/phone/state` |
+
+Chat history is stored per device in the Durable Object (key `chat:<deviceId>`),
+capped at **200 messages**; the oldest is dropped when a new one arrives over
+the cap. `GET /agent/chat` returns at most the newest 50 when `since` is left
+out (use `next` as the next `since` to page forward).
 
 Actions are the same as the local API: `ping`, `state`, `anim {name}`, `say {text, seconds?}`,
+`chat {text, from?}`, `bubble {width?, height?, textSize?, opacity?, seconds?, position?, dark?}`,
 `move {x?, y?, dx?, dy?}`, `size {dp}`, `show`, `hide`, `pack {baseUrl}` (or `{jsonUrl, sheetUrl}`),
 plus the sense actions `look`, `listen {seconds}` and `camera` (section 6).
-Validation matches the local API: `say` text 1–200 chars, `seconds` > 0, `anim` name ≤ 64,
-`move` either x/y or dx/dy, `size` dp > 0, `pack` an http(s) URL.
+Validation matches the local API: `say` text 1–200 chars, `chat` text 1–1000 chars,
+`seconds` > 0, `anim` name ≤ 64, `move` either x/y or dx/dy, `size` dp > 0, `pack` an http(s) URL.
+The local API has the same two additions: `POST /chat {text, from?}` and `POST /bubble {…}`.
+The bubble settings itself (defaults: `width`: 220, `height`: 160, `textSize`: 16,
+`opacity`: 0.95, `seconds`: 12, `position`: `top`, `dark`: false) are saved in the app
+and shown as `bubbleSettings` in `GET /state`, `GET /phone/state` and `GET /agent/state`.
 
 ### Curl examples
 
@@ -565,7 +579,45 @@ curl -s -X POST https://sprite-pet-relay.joemobetta.com/agent/command \
 ```
 
 Reply: `{"ok":true,"id":"<uuid>","status":"queued"}`. Within ~2 s the phone runs
-it and shows the bubble; the command's status becomes `done`.
+it and shows the bubble; the command's status becomes `done`. `say` stays a
+quick one-line bubble; use `chat` for the chat bubble and reply panel.
+
+**Send a chat message to the phone (v1.4.0):**
+
+```bash
+curl -s -X POST $RELAY/agent/command \
+  -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"chat","args":{"text":"Hi Joseph, did you see this?"}}'
+```
+
+Reply: `{"ok":true,"id":"<uuid>","status":"queued","chat":{"id":"<uuid>","from":"agent","text":"Hi Joseph, did you see this?","ts":…,"at":"…"}}`.
+The phone shows it in the bubble near the pet (12 s by default) and keeps it
+in the chat panel. Tap the bubble on the phone to open the panel and reply.
+
+**Read Joseph's replies (and anything new since your last read):**
+
+```bash
+# newest 50 messages (first read, no cursor)
+curl -s -H "$A" "$RELAY/agent/chat?deviceId=android-1"
+# only what is new since the id that came back as .next
+curl -s -H "$A" "$RELAY/agent/chat?deviceId=android-1&since=<next-id>"
+# or since an ISO time
+curl -s -H "$A" "$RELAY/agent/chat?deviceId=android-1&since=2026-12-26T00:00:00Z"
+```
+
+Reply: `{"ok":true,"deviceId":"android-1","count":1,"total":2,"messages":[{"id":"…","from":"owner","text":"Yes, I see it","ts":…,"at":"…"}],"next":"<id>"}`.
+Use the returned `next` value as the next `since`.
+
+**Change the bubble from the agent side:**
+
+```bash
+curl -s -X POST $RELAY/agent/command -H "$A" -H "Content-Type: application/json" \
+  -d '{"deviceId":"android-1","action":"bubble","args":{"width":320,"height":240,"textSize":20,"position":"bottom","seconds":20}}'
+```
+
+All fields are optional; omit the ones you do not want to change. The phone
+applies them at once and they show up as `bubbleSettings` in `/state` and
+`/agent/state`.
 
 ```bash
 # other commands
@@ -602,7 +654,7 @@ the page itself contains no keys. Server-side state is never returned by `/`.
 
 ```bash
 cd relay
-node --test test/*.test.mjs    # 14 tests: auth, validation, queue, poll/result, state, media, errors
+node --test test/*.test.mjs    # 20 tests: auth, validation, queue, poll/result, state, media, agents, chat (auth, store, since cursor, cap 200, per-device), bubble settings, errors
 ```
 
 The tests use an in-memory stand-in for Durable Object storage and call the
@@ -654,6 +706,35 @@ Notes from Android:
   status bar while the projection is active.
 - If the user stops the projection from the status bar, the eye (and Ear in
   device mode) turns off and the toggles reset.
+
+### Android 14+ foreground service fix (v1.4.0)
+
+The overlay service declares `specialUse|mediaProjection|microphone|camera` and
+the manifest has `FOREGROUND_SERVICE_MEDIA_PROJECTION`,
+`FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_CAMERA`, `RECORD_AUDIO` and
+`CAMERA`. Starting a sense now works in the order Android 14+ requires:
+
+1. The visible app screen asks for consent / the runtime permission (the
+   overlay pills open the app first).
+2. `SpriteService.enableSense` raises the foreground service type first
+   (`startForeground` with `mediaProjection`, plus `microphone` and/or `camera`
+   as needed) and only then calls `getMediaProjection` / `AudioRecord` / the
+   camera. That removes the old `Media projections require a foreground service
+   of type ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` failure.
+   Turning a sense off stops the projection first, then drops the type.
+3. Every failure shows a plain line on screen (in the app under the Senses
+   heading and as a bubble over the pet), not only a toast: `Eye needs screen
+   permission`, `Ear needs mic permission`, `Camera needs camera permission`,
+   `Camera can only start from the app screen`, `Camera can only start while
+   the phone is unlocked`, `Camera is busy in another app`, `Ear could not
+   record audio: this app may block audio capture. Try Phone mic as the ear
+   source.`, `No audio was captured; ...`, `Screen capture could not start`.
+
+Known Android limits, handled with those messages and no crash: a screen
+consent token works once (starting again asks for consent again); microphone
+and camera foreground services only start while an app screen is visible; the
+camera fails while the phone is locked or another app holds it; some apps block
+audio capture (use Phone mic as the source).
 
 ### What stays private
 
@@ -897,6 +978,31 @@ curl -s -i $API/state
     `POST /pack` with `baseUrl` (see above). The sprite switches to the new
     pack and the app shows the new pack name. You can also test the phone file
     picker with **Pick pack**.
+12. Chat bubble (v1.4.0): with the relay connected, send a chat message from
+    the laptop (`action:"chat"`, section 5). It appears in a rounded bubble
+    near the pet and stays for 12 s by default; each new message resets the
+    timer and the newest message is at the bottom.
+13. Tap the bubble over the pet: the chat panel opens over the overlay. It shows the last 50 messages, agent on the
+    left and you on the right, 16 sp dark text on light bubbles, a text field
+    and **Send** at the bottom, an X at the top right, and `relay on` or
+    `relay off` under the title. Tap X (or Back) to close it.
+14. Type a reply and tap **Send**. With the relay on, the relay stores it as
+    `from:"owner"`; read it from the laptop with `GET /agent/chat?deviceId=android-1`.
+15. Relay off: turn off "Connect to the relay" in the app (or stop the
+    overlay) and open the panel: the line says `relay off`, messages still show
+    and stay on the phone, and replies reach the agent only when the relay is
+    on again.
+16. Bubble settings: send `action:"bubble"` (for example
+    `{"width":320,"height":240,"textSize":20,"position":"bottom"}`); the bubble
+    changes at once and `bubbleSettings` in `/state` shows the new values.
+17. Senses (v1.4.0 fix): open the app, switch **Eye** on and allow the consent
+    pop-up. The eye pill fills and the agent can read
+    `GET /agent/latest?deviceId=android-1&type=screen`. Then **Ear** (Device
+    sound asks for screen consent and mic; Phone mic asks for mic only) and
+    **Camera** (allow the camera permission while the phone is unlocked).
+    `listen` should return an `.m4a` clip and `camera` a JPEG. If a permission
+    is denied, the plain message stays under the Senses heading and also shows
+    as a bubble over the pet.
 
 ---
 
@@ -925,9 +1031,10 @@ Project layout:
 ```
 app/src/main/AndroidManifest.xml
 app/src/main/java/com/mobetta/spritepet/
-  MainActivity.kt    single-screen UI, SAF pack picker, relay settings
-  SpriteService.kt   foreground service, overlay window, wandering, API actions, relay loop
-  PetView.kt         sprite + speech bubble drawing, nearest-neighbour, frame clock, touch
+  MainActivity.kt    single-screen UI, SAF pack picker, relay settings, sense errors
+  SpriteService.kt   foreground service, overlay window, wandering, API actions, chat, relay loop
+  PetView.kt         sprite + speech/chat bubble drawing, nearest-neighbour, frame clock, touch
+  ChatPanel.kt       chat window over the overlay, local chat history (cap 200)
   SpritePack.kt      sprite.json parser + animation fallbacks
   PackStore.kt       pack storage in files dir, active pack, prefs, API key, relay settings
   BuiltinArt.kt      placeholder 16x16 blob sheet drawn in code
@@ -935,7 +1042,7 @@ app/src/main/java/com/mobetta/spritepet/
   PackDownloader.kt  pack download shared by the local API and the relay client
   RelayClient.kt     relay poller: poll, run command, post result, report state
 app/src/main/res/layout/activity_main.xml
-dist/sprite-pet-debug.apk        built debug APK (v1.3.0)
+dist/sprite-pet-debug.apk        built debug APK (v1.4.0)
   relay/
   AGENT_ACCESS.md    agent key + curl example (gitignored, never committed)
   src/index.js       Cloudflare Worker + Durable Object SpritePetRoom
@@ -947,7 +1054,7 @@ site/                download page + APK deployment on Freebuff Sites
 
 ---
 
-## 10. Known limits (v1.3.0)
+## 10. Known limits (v1.4.0)
 
 - This build was compiled and its APK signature was checked, but it has not
   been run on a physical phone in this environment. Steps 1–11 above are the
@@ -985,10 +1092,22 @@ device key default is compiled into the public APK/source for device
   version and a new `secret_text` binding, then update
   `relay/AGENT_ACCESS.md`. Agent keys cannot be rotated in place: make a new
   agent and delete the old one.
-- Senses (v1.2.0) were compiled into the APK but have not been run on a real
-  phone in this environment: screen capture consent, audio encode and camera
-  capture need the on-device check above. `POST /phone/media`,
-  `GET /agent/latest` and the new actions were tested live with curl.
+- Senses (v1.4.0 fix) were compiled into the APK; the new foreground-type
+  ordering and plain error messages have not been run on a real Android 14+
+  phone in this environment. That on-device check is step 17 above.
+  `POST /phone/media`, `GET /agent/latest` and the sense actions were tested
+  live with curl.
+- Chat (v1.4.0): the relay chat endpoints (`chat` command, `GET /agent/chat`,
+  `POST /phone/chat`, cap 200, since cursor, per-device history) and the
+  `bubble` action were tested live with curl and covered by 20 Worker tests.
+  The overlay bubble, chat panel, local history and `bubble` settings were
+  compiled into the APK but have not been run on a phone here: steps 12–16
+  above are the on-device check.
+- A chat message sent by the agent stays on the relay (per-device history,
+  cap 200) and on the phone (`files/chat_history.json`, cap 200); the bubble
+  shows the newest up to 3 messages and the panel shows the last 50. While the
+  relay is off the panel shows `relay off`, replies are kept on the phone only
+  and are not sent to the relay later.
 - Screen capture, audio capture and camera run while the overlay service is
   alive and the toggle is on; Android may stop a sense (and flip its toggle off)
   if the permission is revoked or the projection is stopped from the status bar.

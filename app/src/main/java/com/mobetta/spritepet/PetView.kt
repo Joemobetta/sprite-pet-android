@@ -2,6 +2,7 @@ package com.mobetta.spritepet
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -17,15 +18,16 @@ import kotlin.math.abs
 
 /**
  * The overlay view. It draws one frame of the active pack (nearest-neighbour
- * scaling, so pixel art stays crisp) and a speech bubble above it.
+ * scaling, so pixel art stays crisp) and a rounded speech / chat bubble.
  *
- * Layout of the view:
+ * Layout of the view (bubble position "top"):
  *
- *   [ pad |      speech bubble (slot)      | pad ]
+ *   [ pad |      bubble slot (above)       | pad ]
  *   [ pad |             sprite             | pad ]
  *
- * The view is wider than the sprite so the bubble can overflow to the sides;
- * the sprite is always centered horizontally and sits at the bottom.
+ * With position "bottom" the bubble slot is below the sprite instead.
+ * The window grows and shrinks with the bubble, the sprite always stays at
+ * the same screen position because the service offsets the window.
  */
 class PetView(context: Context) : View(context) {
 
@@ -38,17 +40,20 @@ class PetView(context: Context) : View(context) {
         fun onPetOneShotEnd()
         /** One of the small sense buttons ("eye", "ear", "camera") was tapped. */
         fun onSenseTap(kind: String)
+        /** The chat bubble was tapped: open the chat panel. */
+        fun onBubbleTap()
     }
 
     var listener: Listener? = null
 
     private val density = resources.displayMetrics.density
 
-    /** Horizontal padding around the sprite, inside the window. */
+    /** Minimum horizontal padding around the sprite, inside the window. */
     val padPx: Float = 48f * density
 
-    /** Height reserved above the sprite for the speech bubble. */
-    val bubbleSlotPx: Float = 56f * density
+    /** Slot above the sprite when only a short say bubble (or the sense buttons) needs room. */
+    private val saySlotPx: Float = 56f * density
+    private val buttonsPx: Float = 26f * density
 
     private var pack: SpritePack? = null
     private var spec: AnimSpec = AnimSpec(0, listOf(0), 8f, true)
@@ -58,7 +63,17 @@ class PetView(context: Context) : View(context) {
     private var clockOn = false
     private var finished = false
     private var sizeDp = 64f
+
     private var bubble = ""
+    private var bubbleIsChat = false
+
+    // Bubble style (set by the service from PackStore; changed by the "bubble" command).
+    private var bubbleWpx = 220f * density
+    private var bubbleHpx = 160f * density
+    private var bubbleTextSizePx = 16f * density
+    private var bubbleOpacity = 0.95f
+    private var bubbleAtBottom = false
+    private var bubbleDark = false
 
     /** Resolved name of the animation that is playing now. */
     var animName: String = "idle"
@@ -80,7 +95,7 @@ class PetView(context: Context) : View(context) {
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFF172038.toInt()
-        textSize = 13f * density
+        textSize = 16f * density
         textAlign = Paint.Align.CENTER
         typeface = Typeface.DEFAULT
     }
@@ -95,6 +110,7 @@ class PetView(context: Context) : View(context) {
     private var senseEar = false
     private var senseCam = false
     private var pressedSense = -1
+    private var pressedBubble = false
     private val senseRects = Array(3) { RectF() }
     private val senseFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val senseText = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -109,7 +125,6 @@ class PetView(context: Context) : View(context) {
         color = 0xFFFFFFFF.toInt()
     }
 
-    private val MAX_BUBBLE_LINES = 2
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downRawX = 0f
     private var downRawY = 0f
@@ -128,11 +143,34 @@ class PetView(context: Context) : View(context) {
             return spriteWidthPx * p.frameHeight.toFloat() / p.frameWidth.toFloat()
         }
 
-    /** Window width in pixels (sprite + bubble overflow padding). */
-    fun windowWidthPx(): Int = (spriteWidthPx + 2f * padPx).toInt()
+    private fun bubbleVisible(): Boolean = bubble.isNotEmpty()
 
-    /** Window height in pixels (bubble slot + sprite). */
-    fun windowHeightPx(): Int = (spriteHeightPx + bubbleSlotPx).toInt()
+    private fun chatSlotPx(): Float = maxOf(bubbleHpx + 14f * density, saySlotPx)
+
+    /** Space reserved in the window above the sprite (sense buttons and/or top bubble). */
+    val topSlotPx: Float
+        get() = when {
+            bubbleAtBottom -> buttonsPx
+            bubbleVisible() && bubbleIsChat -> chatSlotPx()
+            else -> saySlotPx
+        }
+
+    /** Space reserved in the window below the sprite (bottom bubble). */
+    val bottomSlotPx: Float
+        get() = if (bubbleAtBottom && bubbleVisible()) maxOf(bubbleHpx + 14f * density, 8f * density) else 0f
+
+    /** Window width in pixels (sprite plus room for the bubble / padding). */
+    fun windowWidthPx(): Int {
+        val spriteWin = (spriteWidthPx + 2f * padPx).toInt()
+        val bubbleWin = if (bubbleVisible()) (bubbleWpx + 8f * density).toInt() else 0
+        return maxOf(spriteWin, bubbleWin)
+    }
+
+    /** Window height in pixels (top slot + sprite + bottom slot). */
+    fun windowHeightPx(): Int = (topSlotPx + spriteHeightPx + bottomSlotPx).toInt()
+
+    /** Horizontal offset from the sprite's left edge to the window's left edge. */
+    val offsetPx: Float get() = (windowWidthPx() - spriteWidthPx) / 2f
 
     fun setPack(pack: SpritePack) {
         this.pack = pack
@@ -145,10 +183,36 @@ class PetView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun setBubble(text: String?) {
+    /** Show text in the bubble. chat=true allows multiple lines up to the bubble height. */
+    fun setBubble(text: String?, chat: Boolean = false) {
         val next = text ?: ""
-        if (next != bubble) {
+        val nextChat = if (next.isEmpty()) false else chat
+        if (next != bubble || nextChat != bubbleIsChat) {
             bubble = next
+            bubbleIsChat = nextChat
+            if (next.isEmpty()) bubbleRect.setEmpty()
+            requestLayout()
+            invalidate()
+        }
+    }
+
+    /** Apply bubble size/text/opacity/position/colour settings. */
+    fun setBubbleStyle(widthDp: Float, heightDp: Float, textSp: Float, opacity: Float, position: String, dark: Boolean) {
+        val w = widthDp * density
+        val h = heightDp * density
+        val ts = textSp * density
+        val op = opacity.coerceIn(0.3f, 1f)
+        val bot = position == "bottom"
+        if (w != bubbleWpx || h != bubbleHpx || ts != bubbleTextSizePx || op != bubbleOpacity ||
+            bot != bubbleAtBottom || dark != bubbleDark
+        ) {
+            bubbleWpx = w
+            bubbleHpx = h
+            bubbleTextSizePx = ts
+            bubbleOpacity = op
+            bubbleAtBottom = bot
+            bubbleDark = dark
+            requestLayout()
             invalidate()
         }
     }
@@ -241,7 +305,7 @@ class PetView(context: Context) : View(context) {
         val sw = spriteWidthPx
         val sh = spriteHeightPx
         val left = (width - sw) / 2f
-        val top = height - sh
+        val top = height - bottomSlotPx - sh
 
         val frameIdx = spec.frames.getOrElse(framePos) { spec.frames.first() }
         val col = (frameIdx % p.cols).coerceIn(0, p.cols - 1)
@@ -250,7 +314,7 @@ class PetView(context: Context) : View(context) {
         dstRect.set(left.toInt(), top.toInt(), (left + sw).toInt(), (top + sh).toInt())
         canvas.drawBitmap(p.sheet, srcRect, dstRect, spritePaint)
 
-        if (bubble.isNotEmpty()) drawBubble(canvas, left + sw / 2f, top - 3f * density)
+        if (bubble.isNotEmpty()) drawBubble(canvas, left + sw / 2f, top, top + sh) else bubbleRect.setEmpty()
 
         // A small red dot on the pet whenever any sense is on.
         if (senseEye || senseEar || senseCam) {
@@ -296,26 +360,48 @@ class PetView(context: Context) : View(context) {
         }
     }
 
-    private fun drawBubble(canvas: Canvas, cx: Float, bottom: Float) {
-        val maxW = width - 10f * density
-        if (maxW < 24f * density) return
-        val lines = wrapText(bubble, maxW - 18f * density)
+    private fun drawBubble(canvas: Canvas, cx: Float, spriteTop: Float, spriteBottom: Float) {
+        val maxBoxW = minOf(bubbleWpx, width - 8f * density)
+        if (maxBoxW < 24f * density) return
+        textPaint.textSize = bubbleTextSizePx
+        textPaint.textAlign = if (bubbleIsChat) Paint.Align.LEFT else Paint.Align.CENTER
+        ellipsisPaint.textSize = bubbleTextSizePx
         val fm = textPaint.fontMetrics
-        val lineH = (fm.descent - fm.ascent) + 1f * density
-        val boxH = lines.size * lineH + 10f * density
+        val lineH = (fm.descent - fm.ascent) + 2f * density
+        val maxLines = if (bubbleIsChat) {
+            ((bubbleHpx - 10f * density) / lineH).toInt().coerceIn(1, 16)
+        } else 2
+        val lines = wrapText(bubble, maxBoxW - 20f * density, maxLines)
+        if (lines.isEmpty()) return
+        val boxH = minOf(lines.size * lineH + 10f * density, maxOf(bubbleHpx, 10f * density + lineH))
         val widest = lines.maxOf { textPaint.measureText(it) }
-        val boxW = (widest + 18f * density).coerceIn(24f * density, maxW)
+        val boxW = (widest + 20f * density).coerceIn(minOf(40f * density, maxBoxW), maxBoxW)
         val l = (cx - boxW / 2f).coerceIn(4f * density, (width - 4f * density - boxW).coerceAtLeast(4f * density))
-        val t = (bottom - boxH).coerceAtLeast(2f * density)
+        val t = if (bubbleAtBottom) {
+            (spriteBottom + 9f * density).coerceAtMost((height - boxH - 2f * density).coerceAtLeast(2f * density))
+        } else {
+            (spriteTop - 9f * density - boxH).coerceAtLeast(buttonsPx + 1f * density)
+        }
         bubbleRect.set(l, t, l + boxW, t + boxH)
-        val r = 9f * density
+        val r = 10f * density
 
-        // Little pointer triangle under the bubble, aimed at the sprite.
-        val tipX = cx.coerceIn(l + 12f * density, l + boxW - 12f * density)
+        val alpha = (bubbleOpacity.coerceIn(0.3f, 1f) * 255f).toInt()
+        bubbleFill.color = if (bubbleDark) Color.argb(alpha, 0x17, 0x20, 0x38) else Color.argb(alpha, 0xFF, 0xFF, 0xFF)
+        bubbleStroke.color = if (bubbleDark) 0xFF9FB0C9.toInt() else 0xFF172038.toInt()
+        textPaint.color = if (bubbleDark) 0xFFF2F6FF.toInt() else 0xFF172038.toInt()
+
+        // Little pointer aimed at the sprite: below the box for position top, above it for bottom.
+        val tipX = cx.coerceIn(l + 14f * density, l + boxW - 14f * density)
         pointerPath.reset()
-        pointerPath.moveTo(tipX - 5f * density, bubbleRect.bottom - 1f)
-        pointerPath.lineTo(tipX, bubbleRect.bottom + 5f * density)
-        pointerPath.lineTo(tipX + 5f * density, bubbleRect.bottom - 1f)
+        if (bubbleAtBottom) {
+            pointerPath.moveTo(tipX - 5f * density, bubbleRect.top + 1f)
+            pointerPath.lineTo(tipX, bubbleRect.top - 5f * density)
+            pointerPath.lineTo(tipX + 5f * density, bubbleRect.top + 1f)
+        } else {
+            pointerPath.moveTo(tipX - 5f * density, bubbleRect.bottom - 1f)
+            pointerPath.lineTo(tipX, bubbleRect.bottom + 5f * density)
+            pointerPath.lineTo(tipX + 5f * density, bubbleRect.bottom - 1f)
+        }
         pointerPath.close()
         canvas.drawPath(pointerPath, bubbleFill)
 
@@ -324,14 +410,23 @@ class PetView(context: Context) : View(context) {
 
         val maxTextW = boxW - 16f * density
         for ((i, line) in lines.withIndex()) {
-            val shown = TextUtils.ellipsize(line, ellipsisPaint, maxTextW, TextUtils.TruncateAt.END).toString()
             val baseline = t + 5f * density - fm.ascent + i * lineH
-            canvas.drawText(shown, l + boxW / 2f, baseline, textPaint)
+            if (bubbleIsChat) {
+                val shown = TextUtils.ellipsize(line, ellipsisPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+                canvas.drawText(shown, l + 10f * density, baseline, textPaint)
+            } else {
+                val shown = TextUtils.ellipsize(line, ellipsisPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+                canvas.drawText(shown, l + boxW / 2f, baseline, textPaint)
+            }
         }
     }
 
-    private fun wrapText(text: String, maxWidth: Float): List<String> {
-        val out = ArrayList<String>()
+    /**
+     * Wrap text into lines no wider than maxWidth. For chat bubbles more lines
+     * than maxLines are cut from the top, so the newest line is always shown.
+     */
+    private fun wrapText(text: String, maxWidth: Float, maxLines: Int): List<String> {
+        val all = ArrayList<String>()
         for (para in text.split('\n')) {
             val words = para.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
             if (words.isEmpty()) continue
@@ -341,19 +436,17 @@ class PetView(context: Context) : View(context) {
                 if (line.isEmpty() || textPaint.measureText(cand) <= maxWidth) {
                     line = cand
                 } else {
-                    out.add(line)
+                    all.add(line)
                     line = word
                 }
-                if (out.size >= MAX_BUBBLE_LINES) break
             }
-            if (out.size >= MAX_BUBBLE_LINES) break
-            if (line.isNotEmpty()) out.add(line)
-            if (out.size >= MAX_BUBBLE_LINES) break
+            if (line.isNotEmpty()) all.add(line)
         }
-        return if (out.isEmpty()) listOf(text) else out.take(MAX_BUBBLE_LINES)
+        if (all.isEmpty()) return listOf(text)
+        return if (all.size > maxLines) all.subList(all.size - maxLines, all.size) else all
     }
 
-    // ---- touch: drag to move, tap to react ---------------------------------
+    // ---- touch: drag to move, tap to react, tap bubble for chat -----------
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
@@ -364,6 +457,10 @@ class PetView(context: Context) : View(context) {
                         return true
                     }
                 }
+                if (bubble.isNotEmpty() && bubbleRect.contains(event.x, event.y)) {
+                    pressedBubble = true
+                    return true
+                }
                 downRawX = event.rawX
                 downRawY = event.rawY
                 lastRawX = downRawX
@@ -373,7 +470,7 @@ class PetView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (pressedSense >= 0) return true
+                if (pressedSense >= 0 || pressedBubble) return true
                 if (!dragging) {
                     if (abs(event.rawX - downRawX) > touchSlop || abs(event.rawY - downRawY) > touchSlop) {
                         dragging = true
@@ -396,6 +493,11 @@ class PetView(context: Context) : View(context) {
                     invalidate()
                     return true
                 }
+                if (pressedBubble) {
+                    pressedBubble = false
+                    if (bubbleRect.contains(event.x, event.y)) listener?.onBubbleTap()
+                    return true
+                }
                 if (dragging) {
                     dragging = false
                     listener?.onPetDragEnd()
@@ -408,6 +510,10 @@ class PetView(context: Context) : View(context) {
                 if (pressedSense >= 0) {
                     pressedSense = -1
                     invalidate()
+                    return true
+                }
+                if (pressedBubble) {
+                    pressedBubble = false
                     return true
                 }
                 if (dragging) {
